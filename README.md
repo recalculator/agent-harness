@@ -53,6 +53,17 @@ cd src-tauri && BENCH_LIVE=1 BENCH_LIVE_SAMPLE=/tmp/bench-live \
   cargo test --release live_end_to_end -- --ignored --nocapture
 ```
 
+Native app checks (drive the real packaged app's UI on a copy of the data; see
+`native-tests/` and IMPLEMENTATION_STATUS.md). Quit any running Bench first, since
+only one copy can run:
+
+```sh
+mkdir -p /tmp/bench-native/data
+native-tests/run.sh "$(native-tests/build.sh 02-three-slots.js)" /tmp/bench-native/data
+```
+
+`scripts/make-sample.sh --web <dir>` makes a sample with a Playwright browser test.
+
 ## Launching
 
 After `npm run app:build`, open `src-tauri/target/release/bundle/macos/Bench.app`
