@@ -306,3 +306,31 @@ input:focus, textarea:focus, select:focus { outline: 2px solid rgba(232, 149, 74
 .tab-body .btn-danger { color: #fff; }
 
 .retry-row { font-style: normal; display: flex; align-items: center; gap: 8px; }
+
+/* ---------- attachments ---------- */
+.composer { position: relative; }
+.composer.dragging { outline: 2px dashed var(--amber); outline-offset: -4px; }
+.drop-overlay { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; background: rgba(247, 239, 227, 0.92); color: var(--ink); font-weight: 600; z-index: 2; pointer-events: none; }
+.composer-actions { gap: 8px; }
+.composer-actions .hint { flex: 1; }
+.att-pending { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
+.msg-atts { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.att-chip { background: var(--paper); border: 1px solid var(--line); border-radius: var(--radius); padding: 5px 8px; max-width: 340px; color: var(--ink); font-size: 12.5px; }
+.att-chip.att-error, .att-chip.att-unsupported, .att-chip.att-needs_ocr { border-color: var(--red); }
+.att-chip.att-processing { border-style: dashed; }
+.att-main { display: flex; align-items: center; gap: 6px; }
+.att-name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.att-ref { font-family: var(--mono); font-size: 11px; background: var(--paper-3); border-radius: 3px; padding: 0 4px; color: var(--ink-2); }
+.att-ver { font-size: 11px; color: var(--ink-2); }
+.att-x { margin-left: auto; border: none; background: none; cursor: pointer; font-size: 15px; line-height: 1; color: var(--ink-2); padding: 0 2px; }
+.att-sub { color: var(--ink-2); font-size: 11.5px; }
+.att-status.bad, .att-detail.bad, .files .bad { color: var(--red); }
+.att-detail { font-size: 11.5px; margin-top: 2px; color: var(--ink-2); }
+.att-skipped { font-size: 12px; color: var(--red); align-self: center; }
+.files-note { margin: 0 0 8px; font-size: 12.5px; }
+.files-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.files-table th { text-align: left; font-weight: 600; color: var(--ink-2); border-bottom: 1px solid var(--line); padding: 4px 6px; }
+.files-table td { vertical-align: top; border-bottom: 1px solid var(--paper-3); padding: 6px; }
+.files-table tr.off { opacity: 0.55; }
+.files-table .small, .files .small { font-size: 11.5px; }
+.files-empty { padding: 6px 2px; }

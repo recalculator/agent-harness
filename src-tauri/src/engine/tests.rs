@@ -1081,3 +1081,24 @@ async fn attachments_survive_restart_and_unfinished_processing_resumes() {
     assert_eq!(a.status, "ready");
     assert_eq!(att::read_text(&a).unwrap(), "PERSISTED-REQ");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reattaching_a_file_to_a_later_message_sends_it_with_that_message() {
+    let fx = fixture(vec![FakeLlm::text("one"), FakeLlm::text("two")]);
+    fx.engine.set_model_vision("fake-model", true);
+    let p = project(&fx, 0, "Again");
+    let img = files_dir(&fx).join("pic.png");
+    std::fs::write(&img, b"\x89PNG\r\n\x1a\nbytes").unwrap();
+    let r1 = attach(&fx, &p.id, &[&img]).await;
+    fx.engine.send_message_with(&p.id, "first", "c1", &[r1.attachments[0].id.clone()]).unwrap();
+    wait_turns(&fx, &p.id).await;
+    // Same file again: deduplicated to the same attachment, linked to the new message too.
+    let r2 = attach(&fx, &p.id, &[&img]).await;
+    assert_eq!(r1.attachments[0].id, r2.attachments[0].id);
+    fx.engine.send_message_with(&p.id, "second", "c2", &[r2.attachments[0].id.clone()]).unwrap();
+    wait_turns(&fx, &p.id).await;
+    let reqs = fx.llm.requests.lock().unwrap().clone();
+    assert_eq!(reqs[1].messages.last().unwrap().images.as_ref().map(|v| v.len()), Some(1));
+    let links = fx.engine.with_db(|c| att::message_links(c, &p.id).map_err(dbe)).unwrap();
+    assert_eq!(links.len(), 2, "chip shown on both messages");
+}

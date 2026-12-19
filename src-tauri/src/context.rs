@@ -149,8 +149,13 @@ pub fn build(conn: &Connection, input: &ContextInput) -> Result<Vec<ChatMsg>, St
     let history = db::list_messages(conn, &p.id, s.history_messages + 1).map_err(dbe)?;
     let trigger_msg_id = if input.trigger_in_history { history.iter().rev().find(|m| m.role == "user").map(|m| m.id.clone()) } else { None };
     let all_att = crate::attachments::list(conn, &p.id).map_err(dbe)?;
+    let msg_links = crate::attachments::message_links(conn, &p.id).map_err(dbe)?;
+    let sent_with = |mid: &str| -> Vec<&crate::attachments::Attachment> {
+        all_att.iter().filter(|a| msg_links.iter().any(|(m, aid)| m == mid && aid == &a.id)).collect()
+    };
+    let trigger_atts: Vec<String> = trigger_msg_id.as_deref().map(|t| sent_with(t).iter().map(|a| a.id.clone()).collect()).unwrap_or_default();
     let att_budget = (remaining * 7 / 20).max(300);
-    let (att_text, images) = attachments_block(conn, &all_att, att_budget, trigger_msg_id.as_deref(), input.vision).map_err(dbe)?;
+    let (att_text, images) = attachments_block(conn, &all_att, att_budget, &trigger_atts, input.vision).map_err(dbe)?;
     if !att_text.is_empty() {
         remaining = remaining.saturating_sub(est_tokens(&att_text));
         system.push_str(&att_text);
@@ -173,7 +178,7 @@ pub fn build(conn: &Connection, input: &ContextInput) -> Result<Vec<ChatMsg>, St
             _ => continue,
         };
         let mut content = if m.role == "event" { format!("[{} event] {}", APP_NAME, m.content) } else { m.content.clone() };
-        let sent: Vec<String> = all_att.iter().filter(|a| a.message_id.as_deref() == Some(m.id.as_str())).map(|a| format!("{} \"{}\"", a.label(), a.name)).collect();
+        let sent: Vec<String> = sent_with(&m.id).iter().map(|a| format!("{} \"{}\"", a.label(), a.name)).collect();
         if !sent.is_empty() {
             content.push_str(&format!("\n[Attached with this message: {}]", sent.join(", ")));
         }
@@ -191,7 +196,7 @@ pub fn build(conn: &Connection, input: &ContextInput) -> Result<Vec<ChatMsg>, St
     msgs.extend(picked);
     let mut trigger = input.trigger.to_string();
     if let Some(tid) = &trigger_msg_id {
-        let sent: Vec<String> = all_att.iter().filter(|a| a.message_id.as_deref() == Some(tid.as_str())).map(|a| format!("{} \"{}\"", a.label(), a.name)).collect();
+        let sent: Vec<String> = sent_with(tid).iter().map(|a| format!("{} \"{}\"", a.label(), a.name)).collect();
         if !sent.is_empty() {
             trigger.push_str(&format!("\n[Attached with this message: {}]", sent.join(", ")));
         }
@@ -206,14 +211,14 @@ pub fn build(conn: &Connection, input: &ContextInput) -> Result<Vec<ChatMsg>, St
 
 /// The reference-files part of the system prompt, within `budget` tokens.
 /// Returns the text and base64 images for a vision model.
-fn attachments_block(conn: &Connection, all: &[crate::attachments::Attachment], budget: usize, trigger_msg: Option<&str>, vision: bool) -> rusqlite::Result<(String, Vec<String>)> {
+fn attachments_block(conn: &Connection, all: &[crate::attachments::Attachment], budget: usize, trigger_atts: &[String], vision: bool) -> rusqlite::Result<(String, Vec<String>)> {
     use crate::attachments as att;
     let mut active: Vec<&att::Attachment> = all.iter().filter(|a| a.active()).collect();
     if active.is_empty() {
         return Ok((String::new(), vec![]));
     }
     // Files sent with the newest message first, then newest first.
-    active.sort_by_key(|a| (a.message_id.as_deref() != trigger_msg || trigger_msg.is_none(), -a.ref_no));
+    active.sort_by_key(|a| (!trigger_atts.contains(&a.id), -a.ref_no));
     let mut full = vec![];
     let mut overview = vec![];
     let mut unreadable = vec![];
@@ -233,7 +238,7 @@ fn attachments_block(conn: &Connection, all: &[crate::attachments::Attachment], 
             }
         }
         if a.kind == "image" {
-            let from_this_message = trigger_msg.is_some() && a.message_id.as_deref() == trigger_msg;
+            let from_this_message = trigger_atts.contains(&a.id);
             if vision && from_this_message && a.size_bytes <= att::MAX_VISION_IMAGE_BYTES && images.len() < 4 {
                 if let Ok(bytes) = std::fs::read(&a.stored_path) {
                     use base64::Engine as _;

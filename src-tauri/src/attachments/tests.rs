@@ -232,3 +232,24 @@ fn tools_never_cross_projects() {
     assert!(tool_read(&c, &b.id, "A1", None, None, None).is_err());
     assert!(tool_search(&c, &b.id, "ALPHA-ONLY", None).unwrap().contains("No matches"));
 }
+
+/// Opt-in: BENCH_EXTRACT_DIR=<folder> cargo test extract_real_files -- --ignored --nocapture
+#[test]
+#[ignore]
+fn extract_real_files() {
+    let dir = std::env::var("BENCH_EXTRACT_DIR").expect("set BENCH_EXTRACT_DIR");
+    for e in std::fs::read_dir(dir).unwrap().flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        let (kind, _, why) = classify(&name);
+        let meta = e.metadata().unwrap();
+        if why.is_some() || meta.len() > MAX_FILE_BYTES {
+            println!("{name}: {kind} skipped ({:?}, {} bytes)", why, meta.len());
+            continue;
+        }
+        let bytes = std::fs::read(e.path()).unwrap();
+        match extract(kind, &bytes) {
+            Ok(x) => println!("{name}: {kind} {} pages={:?} chars={} detail={:?} head={:?}", x.status, x.pages, x.text.chars().count(), x.detail, crate::claude::stream::truncate(&x.text.replace('\n', " | "), 140)),
+            Err(err) => println!("{name}: {kind} ERROR {err}"),
+        }
+    }
+}

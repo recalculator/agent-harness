@@ -10,6 +10,8 @@ out="$data/../$(basename "$scenario" .js)-$(date +%H%M%S)"; mkdir -p "$out" "$da
 before=$(ls ~/Library/Logs/DiagnosticReports | grep -c '^bench' || true)
 # EXTRA_ENV="A=1 B=2" adds environment variables to the app launch.
 extra=(); for kv in ${EXTRA_ENV:-}; do extra+=(--env "$kv"); done
+# PICK_FILES (newline-separated paths, may contain spaces) stands in for the macOS open panel.
+if [ -n "${PICK_FILES:-}" ]; then extra+=(--env "BENCH_TEST_PICK_FILES=$PICK_FILES"); fi
 open -n "$APP" ${extra[@]+"${extra[@]}"} --env BENCH_DATA_DIR="$data" --env BENCH_UI_SCRIPT="$scenario" --env BENCH_UI_REPORT="$out/report.txt" \
   --stdout "$out/stdout.txt" --stderr "$out/stderr.txt"
 sleep 2

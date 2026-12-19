@@ -291,6 +291,8 @@ impl Engine {
                 a.message_id = Some(message_id.to_string());
                 att::update(c, &a).map_err(dbe)?;
             }
+            // A file can be attached again to a later message.
+            att::link_message(c, message_id, &a.id).map_err(dbe)?;
             out.push(a);
         }
         Ok(out)

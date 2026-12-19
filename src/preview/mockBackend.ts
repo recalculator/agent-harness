@@ -3,7 +3,7 @@
 // data, never simulates agent progress over time, and the app shows a banner
 // saying no models or agents are running.
 
-import type { BenchEvent, Dashboard, Message, Project, ProjectDetail, Settings, Task } from "../types";
+import type { Attachment, BenchEvent, Dashboard, Message, Project, ProjectDetail, Settings, Task } from "../types";
 
 const now = () => new Date().toISOString();
 let listeners: ((e: BenchEvent) => void)[] = [];
@@ -46,6 +46,20 @@ state.messages["preview-0"] = [
 ];
 state.messages["preview-1"] = [];
 
+// Static sample attachment rows (preview only: no file is read in the browser).
+const sampleAtt = (ref: number, name: string, kind: string, status: Attachment["status"], extra: Partial<Attachment> = {}): Attachment => ({
+  id: `att-${ref}`, project_id: "preview-0", ref_no: ref, name, kind, mime: "", size_bytes: 48_213, sha256: "", version: 1,
+  supersedes: null, superseded_by: null, status, status_detail: null, source_path: `/Users/you/Downloads/${name}`, stored_path: "",
+  text_path: null, pages: null, lines: null, chars: null, truncated: false, outline: "", page_starts: [], in_context: true,
+  message_id: null, lead_read: "none", lead_read_detail: null, created_at: now(), updated_at: now(), ...extra,
+});
+const attachments: Record<string, Attachment[]> = {
+  "preview-0": [
+    sampleAtt(1, "reading-list-spec.docx", "docx", "ready", { lines: 42, message_id: "m1", lead_read: "full" }),
+    sampleAtt(2, "old-scan.pdf", "pdf", "needs_ocr", { pages: 3, message_id: "m1", status_detail: "No text layer found (0 characters from 3 pages). This looks like a scanned or image-only PDF. Bench has no built-in OCR, so the lead can't read it." }),
+  ],
+};
+
 function slot(p: Project) {
   const tasks = state.tasks[p.id] ?? [];
   const counts: Record<string, number> = {};
@@ -80,6 +94,8 @@ function detail(id: string): ProjectDetail {
     prd_versions: state.prd[id] ? [{ project_id: id, version: 1, content: "", author: "orchestrator", change_note: "Initial draft", created_at: now() }] : [],
     tasks: state.tasks[id] ?? [], runs: [], evidence: [], questions: [], decisions: [], activity: [],
     orchestrator_busy: false, orchestrator_pending: 0, waiting: null,
+    attachments: attachments[id] ?? [], task_attachments: id === "preview-0" ? [["preview-0-T2", "att-1"]] : [],
+    message_attachments: (attachments[id] ?? []).filter((a) => a.message_id).map((a) => [a.message_id!, a.id] as [string, string]), lead_vision: false,
   };
 }
 
@@ -120,6 +136,15 @@ export async function invoke(cmd: string, args: Record<string, any> = {}): Promi
       return null;
     }
     case "retry_reply": throw new Error("Preview mode: no local model is connected.");
+    case "pick_attachment_files": return ["/Users/you/Downloads/requirements.pdf"];
+    case "add_attachments": throw new Error("Preview mode: files can't be read in the browser preview. Use the desktop app to attach files.");
+    case "list_attachments": return attachments[args.projectId] ?? [];
+    case "remove_attachment": case "restore_attachment": {
+      const a = (attachments[args.projectId] ?? []).find((x) => x.id === args.attachmentId);
+      if (a) a.in_context = cmd === "restore_attachment";
+      emit("project_changed", args.projectId);
+      return null;
+    }
     case "get_run_events": return [];
     case "get_prd_version": return null;
     default: return null;
@@ -131,6 +156,10 @@ export async function listen(cb: (e: BenchEvent) => void) {
   return () => {
     listeners = listeners.filter((l) => l !== cb);
   };
+}
+
+export async function onDrop(_cb: (e: { type: "enter" | "over" | "drop" | "leave"; paths?: string[] }) => void) {
+  return () => {};
 }
 
 export async function pickFolder() {

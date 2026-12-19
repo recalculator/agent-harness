@@ -8,11 +8,12 @@ import { useDebouncedCallback } from "../common";
 import { Chat } from "./Chat";
 import { PrdPanel } from "./PrdPanel";
 import { TasksPanel } from "./TasksPanel";
+import { FilesPanel } from "./Attachments";
 import { RunsPanel } from "./RunsPanel";
 import { TestsPanel } from "./TestsPanel";
 import { ProjectSettings } from "./ProjectSettings";
 
-type Tab = "prd" | "tasks" | "runs" | "tests" | "settings";
+type Tab = "prd" | "tasks" | "files" | "runs" | "tests" | "settings";
 
 export function Workspace({ projectId, onBack, onError, onToast, subscribe }: {
   projectId: string;
@@ -146,13 +147,14 @@ export function Workspace({ projectId, onBack, onError, onToast, subscribe }: {
         <Chat detail={d} stream={stream} onError={onError} />
         <div className="ws-side">
           <nav className="tabs" role="tablist">
-            {([["prd", "PRD"], ["tasks", `Tasks${counts.tasks ? ` (${counts.tasks})` : ""}`], ["runs", "Activity"], ["tests", `Tests${d.evidence.length ? ` (${d.evidence.length})` : ""}`], ["settings", "Project"]] as [Tab, string][]).map(([k, label]) => (
+            {([["prd", "PRD"], ["tasks", `Tasks${counts.tasks ? ` (${counts.tasks})` : ""}`], ["files", `Files${(d.attachments ?? []).length ? ` (${(d.attachments ?? []).filter((a) => a.in_context && !a.superseded_by).length})` : ""}`], ["runs", "Activity"], ["tests", `Tests${d.evidence.length ? ` (${d.evidence.length})` : ""}`], ["settings", "Project"]] as [Tab, string][]).map(([k, label]) => (
               <button key={k} role="tab" aria-selected={tab === k} className={tab === k ? "tab active" : "tab"} onClick={() => setTab(k)}>{label}</button>
             ))}
           </nav>
           <div className="tab-body">
             {tab === "prd" && <PrdPanel detail={d} onError={onError} onSaved={load} />}
             {tab === "tasks" && <TasksPanel detail={d} onError={onError} onChanged={load} />}
+            {tab === "files" && <FilesPanel detail={d} onError={onError} onChanged={load} />}
             {tab === "runs" && <RunsPanel detail={d} live={live} />}
             {tab === "tests" && <TestsPanel detail={d} />}
             {tab === "settings" && <ProjectSettings detail={d} onError={onError} onChanged={load} onRemoved={onBack} onToast={onToast} />}

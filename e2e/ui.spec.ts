@@ -73,3 +73,29 @@ test("a failed reply offers Retry and keeps the user's message (preview UI logic
   await expect(page.getByText(/no local model is connected/).first()).toBeVisible();
   await expect(page.locator(".msg-user")).toHaveCount(1);
 });
+
+test("files: chips on sent messages, Files tab statuses, removal (preview UI logic only)", async ({ page }) => {
+  await page.getByTestId("room-0").click();
+  const chips = page.getByTestId("message-attachments").getByTestId("attachment-chip");
+  await expect(chips).toHaveCount(2);
+  await expect(chips.first()).toContainText("reading-list-spec.docx");
+  await expect(page.locator("[data-status=needs_ocr]")).toContainText("Needs OCR");
+  await page.getByRole("tab", { name: /Files/ }).click();
+  const rows = page.getByTestId("file-row");
+  await expect(rows).toHaveCount(2);
+  await expect(page.getByText("your original is never changed or deleted")).toBeVisible();
+  const docx = page.locator("[data-testid=file-row][data-name='reading-list-spec.docx']");
+  await expect(docx).toContainText("Lead read it in full");
+  await expect(docx).toContainText("T2");
+  await docx.getByTestId("file-remove").click();
+  await expect(docx).toHaveAttribute("data-active", "no");
+  await docx.getByTestId("file-restore").click();
+  await expect(docx).toHaveAttribute("data-active", "yes");
+});
+
+test("attaching in the browser preview is refused honestly (preview UI logic only)", async ({ page }) => {
+  await page.getByTestId("room-1").click();
+  await page.getByTestId("attach").click();
+  await expect(page.getByText(/files can't be read in the browser preview/).first()).toBeVisible();
+  await expect(page.getByTestId("pending-attachments")).toHaveCount(0);
+});

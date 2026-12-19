@@ -1558,6 +1558,7 @@ impl Engine {
                 "streaming": streaming,
                 "attachments": crate::attachments::list(c, id).map_err(dbe)?,
                 "task_attachments": crate::attachments::project_links(c, id).map_err(dbe)?,
+                "message_attachments": crate::attachments::message_links(c, id).map_err(dbe)?,
                 "lead_vision": lead_vision,
             }))
         })

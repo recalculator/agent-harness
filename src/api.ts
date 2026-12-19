@@ -3,7 +3,7 @@
 // backend can be used (see src/preview), which never pretends to run agents.
 
 import type {
-  BenchEvent, Dashboard, Diagnostics, Message, PrdVersion, Project, ProjectDetail,
+  AddAttachmentsResult, Attachment, BenchEvent, Dashboard, Diagnostics, Message, PrdVersion, Project, ProjectDetail,
   RunEvent, Settings, TaskSpec, WorkspaceInfo,
 } from "./types";
 
@@ -20,6 +20,8 @@ let invokeImpl: Invoke = async () => {
 };
 let listenImpl: Listen = async () => () => {};
 let pickFolderImpl: () => Promise<string | null> = async () => null;
+type DropEvent = { type: "enter" | "over" | "drop" | "leave"; paths?: string[] };
+let onDropImpl: (cb: (e: DropEvent) => void) => Promise<() => void> = async () => () => {};
 
 export async function initBackend(): Promise<void> {
   if (isTauri) {
@@ -32,11 +34,18 @@ export async function initBackend(): Promise<void> {
       const r = await dialog.open({ directory: true, multiple: false, title: "Choose a project folder" });
       return typeof r === "string" ? r : null;
     };
+    const wv = await import("@tauri-apps/api/webview");
+    // Files dragged from Finder arrive as real paths through Tauri's drag-drop event.
+    onDropImpl = async (cb) => wv.getCurrentWebview().onDragDropEvent((e) => {
+      const p = e.payload as { type: DropEvent["type"]; paths?: string[] };
+      cb({ type: p.type, paths: p.paths });
+    });
   } else if (isPreview) {
     const mock = await import("./preview/mockBackend");
     invokeImpl = mock.invoke;
     listenImpl = mock.listen;
     pickFolderImpl = mock.pickFolder;
+    onDropImpl = mock.onDrop;
   }
 }
 
@@ -53,7 +62,14 @@ export const api = {
   updateProject: (projectId: string, patch: { name?: string; instructions?: string; allowedCommands?: string[] }) =>
     call<Project>("update_project", { projectId, name: patch.name ?? null, instructions: patch.instructions ?? null, allowedCommands: patch.allowedCommands ?? null }),
   removeProject: (projectId: string) => call<void>("remove_project", { projectId }),
-  sendMessage: (projectId: string, text: string, clientId: string) => call<Message>("send_message", { projectId, text, clientId }),
+  sendMessage: (projectId: string, text: string, clientId: string, attachmentIds: string[] = []) =>
+    call<Message>("send_message", { projectId, text, clientId, attachmentIds }),
+  onDragDrop: (cb: (e: DropEvent) => void) => onDropImpl(cb),
+  pickAttachmentFiles: () => call<string[]>("pick_attachment_files"),
+  addAttachments: (projectId: string, paths: string[]) => call<AddAttachmentsResult>("add_attachments", { projectId, paths }),
+  listAttachments: (projectId: string) => call<Attachment[]>("list_attachments", { projectId }),
+  removeAttachment: (projectId: string, attachmentId: string) => call<void>("remove_attachment", { projectId, attachmentId }),
+  restoreAttachment: (projectId: string, attachmentId: string) => call<void>("restore_attachment", { projectId, attachmentId }),
   stopGeneration: (projectId: string) => call<void>("stop_generation", { projectId }),
   retryReply: (projectId: string) => call<void>("retry_reply", { projectId }),
   savePrd: (projectId: string, content: string, note: string) => call<number>("save_prd", { projectId, content, note }),

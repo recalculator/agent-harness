@@ -213,6 +213,17 @@ CREATE TABLE run_attachments (
   PRIMARY KEY (run_id, attachment_id)
 );
 "#,
+), (
+    3,
+    r#"
+CREATE TABLE message_attachments (
+  message_id TEXT NOT NULL,
+  attachment_id TEXT NOT NULL REFERENCES attachments(id) ON DELETE CASCADE,
+  PRIMARY KEY (message_id, attachment_id)
+);
+INSERT OR IGNORE INTO message_attachments (message_id, attachment_id)
+  SELECT message_id, id FROM attachments WHERE message_id IS NOT NULL;
+"#,
 )];
 
 pub fn open(path: &Path) -> DbResult<Connection> {
@@ -885,10 +896,10 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("t.db");
         let c = open(&p).unwrap();
-        assert_eq!(schema_version(&c).unwrap(), 2);
+        assert_eq!(schema_version(&c).unwrap(), 3);
         drop(c);
         let c = open(&p).unwrap();
-        assert_eq!(schema_version(&c).unwrap(), 2);
+        assert_eq!(schema_version(&c).unwrap(), 3);
     }
 
     #[test]

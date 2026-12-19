@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import { api, errText } from "../../api";
-import type { Message, ProjectDetail } from "../../types";
+import type { Attachment, Message, ProjectDetail } from "../../types";
 import { Markdown, clockTime } from "../common";
+import { AttachmentChip, visionNote } from "./Attachments";
 
 const ACTION_LABEL: Record<string, string> = {
   update_prd: "Updated PRD",
@@ -15,7 +16,12 @@ const ACTION_LABEL: Record<string, string> = {
   propose_completion: "Proposed completion",
   record_decision: "Recorded decision",
   update_progress_summary: "Updated summary",
+  read_attachment: "Read a file",
+  search_attachments: "Searched files",
 };
+
+// Files attached but not yet sent, per project (kept when switching projects).
+const pendingByProject = new Map<string, string[]>();
 
 function newClientId() {
   return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
@@ -24,6 +30,14 @@ function newClientId() {
 export function Chat({ detail, stream, onError }: { detail: ProjectDetail; stream: { id: string; text: string } | null; onError: (s: string) => void }) {
   const [text, setText] = useState("");
   const [sending, setSending] = useState(false);
+  const [pending, setPendingState] = useState<string[]>(() => pendingByProject.get(detail.project.id) ?? []);
+  const [dragging, setDragging] = useState(false);
+  const [adding, setAdding] = useState(false);
+  const [skipped, setSkipped] = useState<string[]>([]);
+  const setPending = (ids: string[]) => {
+    pendingByProject.set(detail.project.id, ids);
+    setPendingState(ids);
+  };
   const pendingId = useRef<string | null>(null);
   const list = useRef<HTMLDivElement>(null);
   const p = detail.project;
@@ -50,16 +64,61 @@ export function Chat({ detail, stream, onError }: { detail: ProjectDetail; strea
     if (el) el.scrollTop = el.scrollHeight;
   }, [detail.messages.length, stream?.text]);
 
+  const atts = detail.attachments ?? [];
+  const pendingAtts = pending.map((id) => atts.find((a) => a.id === id)).filter((a): a is Attachment => !!a);
+  const stillProcessing = pendingAtts.some((a) => a.status === "processing");
+
+  const addPaths = async (paths: string[]) => {
+    if (!paths.length) return;
+    setAdding(true);
+    setSkipped([]);
+    try {
+      const r = await api.addAttachments(p.id, paths);
+      const ids = r.attachments.map((a) => a.id);
+      const cur = pendingByProject.get(p.id) ?? [];
+      setPending([...cur, ...ids.filter((id) => !cur.includes(id))]);
+      if (r.skipped.length) setSkipped(r.skipped.map((s) => `${s.path.split("/").pop()}: ${s.reason}`));
+    } catch (e) {
+      onError(errText(e));
+    } finally {
+      setAdding(false);
+    }
+  };
+  const pick = async () => {
+    try {
+      await addPaths(await api.pickAttachmentFiles());
+    } catch (e) {
+      onError(errText(e));
+    }
+  };
+  const latestAdd = useRef(addPaths);
+  latestAdd.current = addPaths;
+  useEffect(() => {
+    let off: (() => void) | undefined;
+    let dead = false;
+    api.onDragDrop((e) => {
+      if (e.type === "enter" || e.type === "over") setDragging(true);
+      else if (e.type === "leave") setDragging(false);
+      else if (e.type === "drop") {
+        setDragging(false);
+        latestAdd.current(e.paths ?? []);
+      }
+    }).then((u) => { if (dead) u(); else off = u; });
+    return () => { dead = true; off?.(); };
+  }, [p.id]);
+
   const send = async () => {
     const t = text.trim();
-    if (!t || sending) return;
+    if ((!t && pending.length === 0) || sending || adding) return;
     // One client id per message: a double submit is ignored by the backend.
     const id = pendingId.current ?? newClientId();
     pendingId.current = id;
     setSending(true);
     try {
-      await api.sendMessage(p.id, t, id);
+      await api.sendMessage(p.id, t, id, pending);
       setText("");
+      setPending([]);
+      setSkipped([]);
       pendingId.current = null;
     } catch (e) {
       const m = errText(e);
@@ -80,7 +139,7 @@ export function Chat({ detail, stream, onError }: { detail: ProjectDetail; strea
             <p className="muted">Example: "I want a little web app to track my reading list. Just me, runs locally, add books and mark them done."</p>
           </div>
         )}
-        {detail.messages.map((m) => <Bubble key={m.id} m={m} />)}
+        {detail.messages.map((m) => <Bubble key={m.id} m={m} atts={(detail.message_attachments ?? []).filter(([mid]) => mid === m.id).map(([, aid]) => atts.find((a) => a.id === aid)).filter((a): a is Attachment => !!a)} />)}
         {stream && stream.text && (
           <div className="msg msg-assistant streaming">
             <div className="msg-meta">Lead · writing…</div>
@@ -103,7 +162,16 @@ export function Chat({ detail, stream, onError }: { detail: ProjectDetail; strea
           <span className="muted">Reply below to answer.</span>
         </div>
       )}
-      <div className="composer">
+      <div className={`composer ${dragging ? "dragging" : ""}`} data-testid="composer-box">
+        {dragging && <div className="drop-overlay">Drop files to attach them to this project</div>}
+        {(pendingAtts.length > 0 || skipped.length > 0) && (
+          <div className="att-pending" data-testid="pending-attachments">
+            {pendingAtts.map((a) => (
+              <AttachmentChip key={a.id} a={a} visionNote={visionNote(detail)} onRemove={() => setPending(pending.filter((x) => x !== a.id))} />
+            ))}
+            {skipped.map((s, i) => <div key={i} className="att-skipped">Not attached: {s}</div>)}
+          </div>
+        )}
         <textarea
           value={text}
           onChange={(e) => {
@@ -116,25 +184,28 @@ export function Chat({ detail, stream, onError }: { detail: ProjectDetail; strea
               send();
             }
           }}
-          placeholder={empty ? "Describe your idea…" : "Message the lead (Enter to send, Shift+Enter for a new line)"}
+          placeholder={pendingAtts.length ? "Say what these files are for (optional)…" : empty ? "Describe your idea…" : "Message the lead (Enter to send, Shift+Enter for a new line)"}
           rows={3}
           aria-label="Message the lead"
           data-testid="composer"
         />
         <div className="composer-actions">
+          <button className="btn" onClick={pick} disabled={adding} data-testid="attach" title="Attach documents, screenshots or code (or drag files onto the chat)">
+            {adding ? "Adding…" : "Attach files"}
+          </button>
           {generating ? (
             <button className="btn" onClick={() => api.stopGeneration(p.id)}>Stop reply</button>
           ) : (
-            <span className="hint">Runs locally on your Mac</span>
+            <span className="hint">{stillProcessing ? "Reading files… you can send now; the lead waits for them." : "Runs locally on your Mac"}</span>
           )}
-          <button className="btn btn-primary" onClick={send} disabled={!text.trim() || sending} data-testid="send">Send</button>
+          <button className="btn btn-primary" onClick={send} disabled={(!text.trim() && pending.length === 0) || sending || adding} data-testid="send">Send</button>
         </div>
       </div>
     </div>
   );
 }
 
-function Bubble({ m }: { m: Message }) {
+function Bubble({ m, atts }: { m: Message; atts: Attachment[] }) {
   if (m.role === "event") {
     return (
       <div className="msg-event">
@@ -155,6 +226,11 @@ function Bubble({ m }: { m: Message }) {
         )}
       </div>
       {m.role === "user" ? <div className="plain">{m.content}</div> : <Markdown text={m.content} />}
+      {atts.length > 0 && (
+        <div className="msg-atts" data-testid="message-attachments">
+          {atts.map((a) => <AttachmentChip key={a.id} a={a} />)}
+        </div>
+      )}
       {m.actions && m.actions.length > 0 && (
         <div className="actions">
           {m.actions.map((a, i) => (

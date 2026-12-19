@@ -282,7 +282,23 @@ fn extract_pdf(bytes: &[u8]) -> Result<Extracted, String> {
     let mut empty_pages = vec![];
     let mut nonws_total = 0usize;
     for (i, p) in pages.iter().take(take).enumerate() {
-        let body = p.trim_matches('\n').replace("\r\n", "\n");
+        // Trim padding and collapse blank runs (some PDF producers pad lines with spaces).
+        let mut body = String::new();
+        let mut blank = 0;
+        for l in p.replace("\r\n", "\n").lines() {
+            let l = l.trim_end();
+            if l.is_empty() {
+                blank += 1;
+                if blank > 1 {
+                    continue;
+                }
+            } else {
+                blank = 0;
+            }
+            body.push_str(l);
+            body.push('\n');
+        }
+        let body = body.trim_matches('\n').to_string();
         let nonws = body.chars().filter(|c| !c.is_whitespace()).count();
         nonws_total += nonws;
         if nonws < 5 {
@@ -601,6 +617,18 @@ pub fn project_links(c: &Connection, project_id: &str) -> rusqlite::Result<Vec<(
 pub fn tasks_linked_to(c: &Connection, attachment_id: &str) -> rusqlite::Result<Vec<String>> {
     let mut st = c.prepare("SELECT task_id FROM task_attachments WHERE attachment_id = ?1")?;
     let r = st.query_map([attachment_id], |r| r.get(0))?;
+    r.collect()
+}
+
+pub fn link_message(c: &Connection, message_id: &str, attachment_id: &str) -> rusqlite::Result<()> {
+    c.execute("INSERT OR IGNORE INTO message_attachments (message_id, attachment_id) VALUES (?1, ?2)", params![message_id, attachment_id])?;
+    Ok(())
+}
+
+/// (message_id, attachment_id) pairs for one project.
+pub fn message_links(c: &Connection, project_id: &str) -> rusqlite::Result<Vec<(String, String)>> {
+    let mut st = c.prepare("SELECT ma.message_id, ma.attachment_id FROM message_attachments ma JOIN attachments a ON a.id = ma.attachment_id WHERE a.project_id = ?1")?;
+    let r = st.query_map([project_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
     r.collect()
 }
 

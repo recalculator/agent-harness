@@ -108,6 +108,30 @@ export interface ProjectDetail {
   orchestrator_busy: boolean; orchestrator_pending: number; waiting: Waiting | null;
   /** The reply streaming right now, if any (so a reopened workspace shows it). */
   streaming?: { id: string; text: string } | null;
+  attachments?: Attachment[];
+  /** [task_id, attachment_id] links set by the lead. */
+  task_attachments?: [string, string][];
+  /** [message_id, attachment_id]: files sent with each message. */
+  message_attachments?: [string, string][];
+  /** Whether the selected lead model can view images (null = not checked yet). */
+  lead_vision?: boolean | null;
+}
+
+export type AttachmentStatus = "processing" | "ready" | "needs_ocr" | "unsupported" | "error";
+
+export interface Attachment {
+  id: string; project_id: string; ref_no: number; name: string; kind: string; mime: string;
+  size_bytes: number; sha256: string; version: number; supersedes: string | null; superseded_by: string | null;
+  status: AttachmentStatus; status_detail: string | null; source_path: string; stored_path: string;
+  text_path: string | null; pages: number | null; lines: number | null; chars: number | null; truncated: boolean;
+  outline: string; page_starts: number[]; in_context: boolean; message_id: string | null;
+  lead_read: "none" | "overview" | "partial" | "full"; lead_read_detail: string | null;
+  created_at: string; updated_at: string;
+}
+
+export interface AddAttachmentsResult {
+  attachments: Attachment[];
+  skipped: { path: string; reason: string }[];
 }
 
 export interface Settings {
