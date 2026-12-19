@@ -9,6 +9,71 @@ real local model and real Claude Code: chat → PRD → tasks → start → test
 (test-first) → builder → tester (validate) → finished. This was driven through the
 real packaged app's UI.
 
+## 2026-12-19: file attachments
+
+Supported formats, limits and behaviour are listed in the README under
+"Reference files". Verified in the packaged `Bench.app` with real qwen3:8b,
+gemma3:4b and Claude Code (haiku, subscription login, `apiKeySource: none`):
+
+- `native-tests/08-attach.js`, all 9 steps pass:
+  - **Attach button**, 11 files at once. Each chip shows name, type, size and
+    status:
+    - ready: docx, pdf, csv, json, py, md;
+    - Needs OCR: a scanned PDF made with `sips`;
+    - error: a corrupt PDF and a 30 MB file;
+    - unsupported: xlsx, with the reason.
+  - **Drag-and-drop** of two more files, including a PNG, with the "this model
+    can't view images" note.
+  - **Lead answers.** Sent with an explaining message; the lead answered from
+    the DOCX and from line 4321 of a 6,000-line manual.
+  - **Files tab** shows what the lead read: full, part (lines 4321), or not
+    read for unreadable files.
+  - **Remove from context** keeps the stored copy.
+  - **Versions and duplicates.** Same name with new content → v2; an identical
+    file is not duplicated.
+  - **Isolation.** Project B sees none of project A's files.
+  - **Vision.** gemma3:4b named the colour of the attached image.
+- `native-tests/10-attach-restart.js`: relaunched with the original files moved
+  away. All 14 rows, statuses, the removal and v2 survived, and the lead still
+  quoted the DOCX and page 2 of the PDF from Bench's copies.
+- `native-tests/09-attach-workflow.js`: a requirement that exists only in an
+  uploaded DOCX (HTTP 413, `{"error":"NOTE_TOO_LONG","max":80}`).
+  - **Lead:** read the DOCX in full, wrote the PRD, created T1 with those exact
+    values and linked the file.
+  - **Builder:** implemented it.
+  - **Tester:** opened the read-only copy
+    (`runs/<run>/A1-…docx.extracted.txt`) and added HTTP tests for 80 vs 81
+    characters.
+  - **Result:** T1 passed and the project finished. `npm test` in the sample:
+    9/9 pass. `run_attachments` recorded v1 and its sha256 for both runs; the
+    per-run copy folders were removed afterwards.
+- **Real data:** a copy of the real database migrated v1 → v3 in the packaged
+  app; the existing 9 messages are byte-identical and a new message got a real
+  reply.
+- **Automated tests:** 120 Rust tests, 7 vitest, 10 Playwright (browser
+  preview, labeled as such).
+
+Attachment limitations:
+
+- **No OCR.** Scanned PDFs are marked Needs OCR; workers can still open the
+  original.
+- **Simulated picker and drag.** The macOS open panel and a real Finder drag
+  were not driven (no Accessibility permission). In test runs only,
+  `BENCH_TEST_PICK_FILES` replaces the open panel and `ui_test_drop` emits
+  Tauri's own drag-drop event with real file paths. The app code after that
+  point is the same.
+- **Builder read the excerpt, not the file.** In the live workflow the builder
+  worked from the full text embedded in its assignment (the document was
+  small) rather than opening the file copy; the tester opened the copy.
+- **Changes during a run** (keep the run's version, flag for review) are
+  covered by Rust tests, not by a live run.
+- **qwen3:8b doesn't search on its own.** It did not call the search/read
+  tools by itself. Bench therefore adds the lines of large files that match
+  your latest question; questions that share no words with the relevant text
+  still depend on the model calling the tools.
+- **Not supported:** .doc, .rtf, iWork, xlsx, pptx, heic, archives. DOCX
+  footnotes, comments and text boxes are not extracted.
+
 ## 2026-12-19: crash on sending a chat message (fixed)
 
 **Symptom.** Sending any message to a project's lead quit the whole app.
