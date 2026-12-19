@@ -43,6 +43,14 @@ impl Engine {
                 self.process_attachment(a.id.clone());
             }
         }
+        // Know right away whether the lead can view attached images, so the
+        // chip can say so before any message is sent.
+        if res.attachments.iter().any(|a| a.kind == "image") {
+            let settings = self.settings();
+            if let Some(m) = settings.model.clone() {
+                self.model_has_vision(&m, &settings).await;
+            }
+        }
         self.changed(project_id);
         Ok(res)
     }

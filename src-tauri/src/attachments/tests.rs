@@ -253,3 +253,16 @@ fn extract_real_files() {
         }
     }
 }
+
+#[test]
+fn auto_matches_finds_the_distinctive_line_not_the_common_ones() {
+    let mut lines: Vec<String> = (1..=3000).map(|i| format!("Section {i}: ordinary text for the notes service, item {i}.")).collect();
+    lines[2199] = "MANUAL: nightly backups run at 03:15 local time and keep 9 copies.".into();
+    let text = lines.join("\n");
+    let q = "From operations-manual.txt: when do nightly backups run? Also what is the note length in the notes service?";
+    let hits = auto_matches(&text, q, 12);
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    assert_eq!(hits[0].0, 2200);
+    assert!(hits[0].1.contains("03:15"));
+    assert!(auto_matches(&text, "what is this?", 12).is_empty());
+}

@@ -796,5 +796,36 @@ pub fn tool_search(c: &Connection, project_id: &str, query: &str, file: Option<&
     Ok(format!("{total} matching line(s){}. Use read_attachment with the file and start_line to read around a match.\n{}", if total > 25 { " (top 25 shown)" } else { "" }, shown.join("\n")))
 }
 
+const STOPWORDS: &[&str] = &["about", "above", "after", "again", "also", "answer", "attached", "because", "been", "before", "being", "below", "between", "both", "briefly", "came", "could", "does", "doing", "each", "file", "files", "from", "have", "having", "here", "into", "just", "like", "more", "most", "name", "only", "other", "please", "should", "some", "such", "tell", "than", "that", "their", "them", "then", "there", "these", "they", "this", "those", "through", "very", "want", "what", "when", "where", "which", "while", "will", "with", "would", "your", "project", "reference"];
+
+/// Lines of one file that share distinctive words with `question`, best first
+/// then in file order. Whole-word matching; words that occur on more than a
+/// fifth of the file's lines carry no signal and are ignored. Never more than
+/// `max_lines` results.
+pub fn auto_matches(text: &str, question: &str, max_lines: usize) -> Vec<(usize, String)> {
+    let words = |s: &str| -> Vec<String> { s.to_lowercase().split(|ch: char| !ch.is_alphanumeric()).filter(|w| w.len() >= 4).map(str::to_string).collect() };
+    let mut terms: Vec<String> = words(question).into_iter().filter(|w| !STOPWORDS.contains(&w.as_str())).collect();
+    terms.sort();
+    terms.dedup();
+    if terms.is_empty() {
+        return vec![];
+    }
+    let lines: Vec<&str> = text.lines().collect();
+    let line_words: Vec<Vec<String>> = lines.iter().map(|l| words(l)).collect();
+    let limit = (lines.len() / 5).max(3);
+    terms.retain(|t| line_words.iter().filter(|lw| lw.contains(t)).count() <= limit);
+    let needed = if terms.len() >= 2 { 2 } else { 1 };
+    let mut hits: Vec<(usize, usize)> = line_words
+        .iter()
+        .enumerate()
+        .map(|(i, lw)| (terms.iter().filter(|t| lw.contains(t)).count(), i))
+        .filter(|(score, _)| *score >= needed)
+        .collect();
+    hits.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    hits.truncate(max_lines);
+    hits.sort_by_key(|h| h.1);
+    hits.into_iter().map(|(_, i)| (i + 1, crate::claude::stream::truncate(lines[i].trim(), 300))).collect()
+}
+
 #[cfg(test)]
 pub(crate) mod tests;

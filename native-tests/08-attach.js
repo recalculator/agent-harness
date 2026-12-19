@@ -54,7 +54,7 @@ await run("send with an explaining message; the lead answers from the files", as
   log("  chips on the sent message: " + sent.querySelectorAll('[data-testid="attachment-chip"]').length);
   if (!/MARIGOLD-42/i.test(b.text)) throw new Error("lead did not use the DOCX content");
   if (!/120/.test(b.text)) throw new Error("note length missing");
-  log("  backups answer (needs read/search tool on the large file): " + (/03:15|3:15/.test(b.text) ? "found 03:15" : "NOT found"));
+  if (!/03:15|3:15/.test(b.text)) throw new Error("backup time (only in line 4321 of the large manual) not answered correctly");
 });
 
 await run("Files tab: project-level list with status and what the lead actually read", async () => {
@@ -64,7 +64,7 @@ await run("Files tab: project-level list with status and what the lead actually 
   const row = (n) => q(`[data-testid="file-row"][data-name="${n}"]`);
   if (!row("Product spec.docx").innerText.includes("Lead read it in full")) throw new Error("docx should be read in full");
   if (row("scanned-contract.pdf").innerText.includes("Lead read")) throw new Error("scan must not be shown as read");
-  if (!row("operations-manual.txt").innerText.match(/overview|part|full/)) throw new Error("manual read status missing");
+  if (!row("operations-manual.txt").innerText.match(/4321/)) throw new Error("manual read status missing");
 });
 
 await run("remove a file from context (original kept)", async () => {

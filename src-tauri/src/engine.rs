@@ -1565,7 +1565,7 @@ impl Engine {
     }
 
     /// Whether the lead model accepts images (Ollama "vision" capability). Cached.
-    async fn model_has_vision(&self, model: &str, settings: &Settings) -> bool {
+    pub(crate) async fn model_has_vision(&self, model: &str, settings: &Settings) -> bool {
         if let Some(v) = self.vision_cache.lk().get(model).copied() {
             return v;
         }
