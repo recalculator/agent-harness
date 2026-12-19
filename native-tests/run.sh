@@ -7,6 +7,13 @@ here="$(cd "$(dirname "$0")/.." && pwd)"
 APP="${BENCH_APP:-$here/src-tauri/target/release/bundle/macos/Bench.app}"
 scenario="$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"; data="$2"; timeout="${3:-300}"; keep="${4:-}"
 out="$data/../$(basename "$scenario" .js)-$(date +%H%M%S)"; mkdir -p "$out" "$data"
+# Single-instance app: if any Bench is already running (for example your own
+# window), a test copy would just hand over to it and the runner would later
+# quit YOUR app. Refuse instead.
+if pgrep -f "Bench.app/Contents/MacOS/bench" >/dev/null; then
+  echo "!!! A Bench instance is already running (pid $(pgrep -f 'Bench.app/Contents/MacOS/bench' | tr '\n' ' ')). Quit it first; the runner will not touch it."
+  exit 3
+fi
 before=$(ls ~/Library/Logs/DiagnosticReports | grep -c '^bench' || true)
 # EXTRA_ENV="A=1 B=2" adds environment variables to the app launch.
 extra=(); for kv in ${EXTRA_ENV:-}; do extra+=(--env "$kv"); done
