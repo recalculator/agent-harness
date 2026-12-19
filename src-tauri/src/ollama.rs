@@ -281,7 +281,7 @@ impl LlmProvider for Ollama {
             let mut buf = crate::claude::stream::LineBuffer::default();
             let mut out = ChatResponse::default();
             let mut handle = |line: &str, out: &mut ChatResponse| -> Result<bool, String> {
-                let v: Value = serde_json::from_str(line).map_err(|e| format!("bad Ollama chunk: {e}"))?;
+                let v: Value = serde_json::from_str(line).map_err(|_| format!("Ollama sent a response Bench could not read (bad Ollama chunk: {})", crate::claude::stream::truncate(line, 120)))?;
                 if let Some(err) = v.get("error").and_then(|e| e.as_str()) {
                     return Err(format!("Ollama error: {err}"));
                 }

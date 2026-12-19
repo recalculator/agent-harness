@@ -634,3 +634,25 @@ async fn missing_model_setting_gives_clear_error_not_crash() {
     assert_eq!(m.role, "error");
     assert!(m.content.contains("No local model selected"));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reply_cut_off_midway_is_a_failed_reply_and_can_be_retried() {
+    struct CutOff;
+    impl crate::ollama::LlmProvider for CutOff {
+        fn chat<'a>(&'a self, _r: crate::ollama::ChatRequest, on_delta: &'a mut (dyn FnMut(&str) + Send), _c: CancellationToken) -> crate::ollama::BoxFut<'a, Result<crate::ollama::ChatResponse, String>> {
+            Box::pin(async move { on_delta("This reply will "); Err(crate::ollama::INTERRUPTED.to_string()) })
+        }
+    }
+    let fx = fixture(vec![FakeLlm::text("Complete answer.")]);
+    let p = project(&fx, 0, "Cut");
+    *fx.engine.llm.write().unwrap() = Arc::new(CutOff);
+    fx.engine.send_message(&p.id, "Hi", "c-1").unwrap();
+    wait_turns(&fx, &p.id).await;
+    let m = last_msg(&fx, &p.id);
+    assert_eq!(m.role, "error");
+    assert!(m.content.starts_with("This reply will") && m.content.contains("cut off") && m.content.contains("Retry"));
+    *fx.engine.llm.write().unwrap() = fx.llm.clone();
+    fx.engine.retry_reply(&p.id).unwrap();
+    wait_turns(&fx, &p.id).await;
+    assert_eq!(last_msg(&fx, &p.id).content, "Complete answer.");
+}

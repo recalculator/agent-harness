@@ -565,12 +565,27 @@ impl Engine {
         if errors > MAX_ACTION_ERRORS {
             content.push_str(&format!("\n\n_{} of my actions were rejected by validation, so nothing ambiguous was executed. You can rephrase or edit the PRD/tasks directly._", errors));
         }
-        let role = if content.is_empty() && failure.as_deref().map(|f| f != "(stopped)").unwrap_or(false) { "error" } else { "assistant" };
+        // A reply cut off by an error is a failed reply (Retry is offered); its
+        // partial text is kept. A reply the user stopped is still a reply.
+        let role = if failure.as_deref().map(|f| f != "(stopped)").unwrap_or(false) { "error" } else { "assistant" };
+        if failure.is_some() {
+            // Keep what was already streamed to the user in the failed round.
+            if let Some((_, streamed)) = self.streams.lk().get(project_id) {
+                let streamed = strip_think(streamed);
+                if streamed.trim().len() > content.trim().len() {
+                    content = streamed.trim().to_string();
+                }
+            }
+        }
         if let Some(f) = &failure {
             if f == "(stopped)" {
                 content.push_str(if content.is_empty() { "_(stopped)_" } else { "\n\n_(stopped)_" });
             } else {
-                content = if content.is_empty() { format!("Local model error: {f}") } else { format!("{content}\n\n_Local model error: {f}_") };
+                content = if content.is_empty() {
+                    format!("Local model error: {f}\n\nYour message is saved. Press **Retry** to try again.")
+                } else {
+                    format!("{content}\n\n_The reply was cut off — local model error: {f}. Press **Retry** to try again._")
+                };
             }
         }
         if content.trim().is_empty() {
