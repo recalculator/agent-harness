@@ -1457,3 +1457,14 @@ fn echoed_bench_notes_are_removed_from_replies() {
     assert_eq!(crate::engine::strip_bench_notes(s), "Lines 2131-2195 are boilerplate.");
     assert_eq!(crate::engine::strip_bench_notes("[a normal bracket] stays"), "[a normal bracket] stays");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tester_dispatch_saved_before_start_is_reported_as_not_building() {
+    let fx = fixture(vec![FakeLlm::tool("dispatch_tester", json!({"key": "T1", "mode": "test_first"})), FakeLlm::text("I have initiated the testing process.")]);
+    let p = project(&fx, 0, "NotYetT");
+    plan(&fx, &p.id, json!([{"key": "T1", "title": "Thing", "description": "d", "acceptance_criteria": ["works"]}]));
+    fx.engine.send_message(&p.id, "Okay, can you keep going?", "c1").unwrap();
+    wait_turns(&fx, &p.id).await;
+    let m = last_msg(&fx, &p.id);
+    assert!(m.content.contains("nothing is being built yet"), "{}", m.content);
+}

@@ -743,7 +743,7 @@ impl Engine {
         }
         // A dispatch saved while the project isn't running starts nothing; say
         // so plainly in case the model's text implies otherwise.
-        if failure.is_none() && action_log.iter().any(|a| a["ok"] == true && a["result"].as_str().map(|r| r.contains("Work begins when the user starts the project")).unwrap_or(false)) {
+        if failure.is_none() && action_log.iter().any(|a| a["ok"] == true && a["result"].as_str().map(|r| r.contains("Work begins when the user starts the project") || r.contains("when the project starts")).unwrap_or(false)) {
             let running = self.with_db(|c| Ok(db::get_project(c, project_id).map_err(dbe)?.map(|p| p.state == ProjectState::Running).unwrap_or(false)))?;
             if !running {
                 content.push_str("\n\n_Bench: nothing is being built yet. Builder guidance was saved; work starts when you click **Start building** or ask the lead to start._");
