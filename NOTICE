@@ -1,0 +1,16 @@
+Bench
+=====
+
+Visual inspiration
+------------------
+The pixel-art office presentation was inspired by the screenshot in the README of
+https://github.com/manntalati/harness. That repository has no license; it was
+viewed only as a visual reference (README text and docs/town.png). It was not
+forked or cloned, and no code, sprites or other assets were copied. All sprites,
+rooms and the app icon in Bench are original and drawn in code
+(src/theme/sprites.ts, src/pixel/renderer.ts, scripts/make-icon.py).
+
+Third-party font
+----------------
+Silkscreen by Jason Kottke, via @fontsource/silkscreen, licensed under the
+SIL Open Font License 1.1.
