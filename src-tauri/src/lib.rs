@@ -301,8 +301,8 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building app");
 
-    app.run(move |handle, event| {
-        if let tauri::RunEvent::ExitRequested { api, .. } = event {
+    app.run(move |handle, event| match event {
+        tauri::RunEvent::ExitRequested { api, .. } => {
             if !sd_exit.swap(true, Ordering::SeqCst) {
                 api.prevent_exit();
                 let handle = handle.clone();
@@ -313,5 +313,22 @@ pub fn run() {
                 });
             }
         }
+        tauri::RunEvent::Exit => {
+            // A macOS app-level quit (Cmd+Q, the app menu, Dock or an Apple Event
+            // "quit") ends the event loop without an ExitRequested that can be
+            // deferred. This runs synchronously before the process exits, so
+            // finish the shutdown here: stop owned worker trees and save their
+            // runs as interrupted. Idempotent if a shutdown already completed.
+            if let Some(state) = handle.try_state::<AppState>() {
+                let engine = state.engine.clone();
+                let done = tauri::async_runtime::block_on(async move {
+                    tokio::time::timeout(std::time::Duration::from_secs(20), engine.shutdown()).await.is_ok()
+                });
+                if !done {
+                    eprintln!("shutdown did not finish within 20s");
+                }
+            }
+        }
+        _ => {}
     });
 }

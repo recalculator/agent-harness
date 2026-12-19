@@ -18,7 +18,7 @@ echo "app pid=$pid  (report: $out/report.txt)"
 peak_b=0; peak_o=0; peak_w=0; worst=1; t=0; exited=0
 while [ $t -lt "$timeout" ]; do
   if ! kill -0 "$pid" 2>/dev/null; then exited=1; break; fi
-  grep -qE " (DONE|QUIT_NOW)$" "$out/report.txt" 2>/dev/null && break
+  grep -qE " (DONE|QUIT_NOW)$| SCENARIO_FAIL " "$out/report.txt" 2>/dev/null && break
   b=$(ps -o rss= -p "$pid" 2>/dev/null | tr -d ' '); b=${b:-0}
   o=$(ps -Ao rss=,comm= | awk '/ollama|llama-server/ {s+=$1} END {print s+0}')
   w=$(ps -Ao rss=,comm= | awk '/WebKit.WebContent|WebKit.Networking|WebKit.GPU/ {s+=$1} END {print s+0}')
@@ -34,7 +34,12 @@ if [ -z "$keep" ] && [ $exited = 0 ]; then
   for i in $(seq 1 20); do kill -0 "$pid" 2>/dev/null || break; sleep 0.5; done
   kill -0 "$pid" 2>/dev/null && echo "!!! app did not quit" || echo "app quit cleanly"
   # Bench workers are the only claude processes started with --json-schema + stream-json.
-  left=$(ps -Ao comm=,args= | awk '$1 ~ /(^|\/)claude$/ && /--json-schema/ && /stream-json/' | wc -l | tr -d ' ')
+  # -ww: without it macOS truncates long command lines and the match silently fails.
+  # Every Bench worker is started with `--name bench:<project>:<role>`.
+  sleep 2
+  left=$(ps -Aww -o args= | grep -c -- "--name [b]ench:" | tr -d ' ')
+  left=$((left))
+  ps -Aww -o pid=,ppid=,args= | grep -- "--name [b]ench:" | cut -c1-120
   echo "Bench Claude worker processes still running: $left"
 fi
 echo "--- stderr (tail)"; tail -5 "$out/stderr.txt" 2>/dev/null

@@ -799,9 +799,16 @@ impl Engine {
     /// return to the queue flagged as interrupted; affected projects wait for
     /// an explicit Resume. Nothing is re-executed automatically.
     pub fn recover(&self) -> Result<usize, String> {
+        self.recover_with(HashSet::new())
+    }
+
+    /// `had_work`: projects whose runs were already saved as interrupted by a
+    /// graceful shutdown; they are marked Interrupted like crash-recovered ones,
+    /// so nothing restarts until the user presses Resume.
+    fn recover_with(&self, had_work: HashSet<String>) -> Result<usize, String> {
         let (count, projects) = self.with_db(|c| {
             let runs = db::active_runs(c).map_err(dbe)?;
-            let mut projects = HashSet::new();
+            let mut projects = had_work;
             for mut r in runs.clone() {
                 if let Some(pid) = r.pid {
                     // Owned orphan from a crash: only if it still looks like the CLI we started.
@@ -843,7 +850,10 @@ impl Engine {
 
     /// App shutdown: cancel owned work and record it as interrupted.
     pub async fn shutdown(self: &Arc<Self>) {
-        self.shutting_down.store(true, Ordering::SeqCst);
+        if self.shutting_down.swap(true, Ordering::SeqCst) && self.run_tokens.lk().is_empty() {
+            return; // an earlier shutdown already finished
+        }
+        let had_work: HashSet<String> = self.with_db(|c| db::active_runs(c).map_err(dbe)).unwrap_or_default().into_iter().map(|r| r.project_id).collect();
         let tokens: Vec<CancellationToken> = self.run_tokens.lk().values().cloned().collect();
         for t in &tokens {
             t.cancel();
@@ -855,7 +865,7 @@ impl Engine {
         while !self.run_tokens.lk().is_empty() && std::time::Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        let _ = self.recover();
+        let _ = self.recover_with(had_work);
     }
 
     // ---------------- scheduler ----------------

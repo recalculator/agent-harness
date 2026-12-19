@@ -743,3 +743,37 @@ fn worker_prompts_explain_unattended_command_rules() {
     assert!(crate::worker::COMMAND_RULES.contains("$?"));
     assert!(crate::worker::COMMAND_RULES.contains("outside the project"));
 }
+
+// Live finding: quitting the packaged app through macOS (Apple Event / Cmd+Q)
+// skipped shutdown and orphaned the running Claude worker. With shutdown now
+// run on exit, the worker's own cancel path saved the run as interrupted, so the
+// project must still be marked Interrupted: nothing restarts until Resume.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn graceful_shutdown_mid_run_stops_worker_and_waits_for_resume() {
+    let fx = fixture(vec![]);
+    let p = project(&fx, 0, "Quit");
+    plan(&fx, &p.id, json!([{"key":"T1","title":"x","acceptance_criteria":["y"]}]));
+    script(&fx, "builder", 1, &[init("b")], Some(&format!("echo '{}'\nsleep 60", init("b"))));
+    fx.engine.start_building(&p.id).unwrap();
+    fx.engine.tick().unwrap();
+    let mut pid = None;
+    for _ in 0..200 {
+        pid = fx.engine.with_db(|c| db::active_runs(c).map_err(dbe)).unwrap().iter().find_map(|r| r.pid);
+        if pid.is_some() { break; }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let pid = pid.expect("worker started") as i32;
+    fx.engine.shutdown().await;
+    assert!(unsafe { libc::kill(pid, 0) } != 0, "worker process is gone after shutdown");
+    let runs = fx.engine.with_db(|c| db::list_runs(c, &p.id, 5).map_err(dbe)).unwrap();
+    assert_eq!(runs[0].status, RunStatus::Interrupted);
+    let t = task(&fx, &p.id, "T1");
+    assert_eq!(t.status, TaskStatus::Queued);
+    assert!(t.interrupted);
+    assert_eq!(proj(&fx, &p.id).state, ProjectState::Interrupted);
+    assert!(messages(&fx, &p.id).iter().any(|m| m.content.contains("interrupted when the app closed")));
+    // A second shutdown (the final exit event after ExitRequested) is a no-op.
+    fx.engine.shutdown().await;
+    // A fresh start of the engine on the same data does not re-dispatch silently.
+    assert!(fx.engine.tick().unwrap().is_empty());
+}
