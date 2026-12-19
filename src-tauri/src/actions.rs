@@ -321,6 +321,8 @@ pub struct ApplyCtx<'a> {
     pub project_id: &'a str,
     pub turn: TurnKind,
     pub latest_user_message: Option<&'a str>,
+    /// Progress log for file reads in the reply being generated.
+    pub reads: Option<&'a std::sync::Mutex<crate::attachments::ReadLog>>,
 }
 
 fn valid_key(k: &str) -> bool {
@@ -328,6 +330,12 @@ fn valid_key(k: &str) -> bool {
     (2..=6).contains(&k.len())
         && k.chars().next().map(|c| c.is_ascii_uppercase()).unwrap_or(false)
         && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+}
+
+/// Words that ask for implementation work to begin.
+fn build_intent(quote: &str) -> bool {
+    let q = format!(" {} ", quote.to_lowercase().replace(|c: char| !c.is_alphanumeric(), " "));
+    [" start", " build", " begin", " implement", " kick off", " kick it off", " launch", " go ahead", " get started", " ship it", " make it so"].iter().any(|w| q.contains(w))
 }
 
 fn normalize_quote(s: &str) -> String {
@@ -574,6 +582,11 @@ fn apply_inner(ctx: &ApplyCtx, action: &Action) -> Result<(String, Effects), Str
             if q.len() < 2 || !normalize_quote(latest).contains(&q) {
                 return Err("the user has not explicitly asked to start in their latest message. Ask them to confirm, or they can click Start building.".into());
             }
+            // The quote must ask for building, not just for the reply to go on
+            // ("keep going" / "continue" are about the conversation).
+            if !build_intent(&q) {
+                return Err(format!("\"{confirmation_quote}\" does not ask to start building (it reads as asking you to continue your reply). Answer the user; if you think it's time to build, ask them to confirm, or they can click Start building."));
+            }
             start_project(c, &project.id)?;
             fx.project_state = Some(ProjectState::Running);
             fx.tasks_changed = true;
@@ -693,8 +706,14 @@ fn apply_inner(ctx: &ApplyCtx, action: &Action) -> Result<(String, Effects), Str
             db::update_project(c, &p).map_err(dbe)?;
             "Progress summary saved.".into()
         }
-        Action::ReadAttachment { file, page, start_line, end_line } => crate::attachments::tool_read(c, &project.id, file, *page, *start_line, *end_line)?,
-        Action::SearchAttachments { query, file } => crate::attachments::tool_search(c, &project.id, query, file.as_deref())?,
+        Action::ReadAttachment { file, page, start_line, end_line } => {
+            let mut g = ctx.reads.map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
+            crate::attachments::tool_read_tracked(c, &project.id, file, *page, *start_line, *end_line, g.as_deref_mut())?
+        }
+        Action::SearchAttachments { query, file } => {
+            let mut g = ctx.reads.map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
+            crate::attachments::tool_search_tracked(c, &project.id, query, file.as_deref(), g.as_deref_mut())?
+        }
     };
     Ok((msg, fx))
 }
@@ -774,7 +793,7 @@ mod tests {
 
     fn run(c: &Connection, pid: &str, turn: TurnKind, user: Option<&str>, name: &str, args: Value) -> Result<(String, Effects), String> {
         let a = parse(&call(name, args))?;
-        apply(&ApplyCtx { conn: c, project_id: pid, turn, latest_user_message: user }, &a)
+        apply(&ApplyCtx { conn: c, project_id: pid, turn, latest_user_message: user, reads: None }, &a)
     }
 
     fn prd() -> Value {
@@ -843,6 +862,11 @@ mod tests {
         let e = run(&c, &pid, TurnKind::User, Some("what do you think of the plan?"), "start_building", json!({"confirmation_quote":"go ahead"})).unwrap_err();
         assert!(e.contains("not explicitly asked"));
         assert_eq!(db::get_project(&c, &pid).unwrap().unwrap().state, ProjectState::Idle);
+        // A request to continue the reply is not a request to build.
+        let e = run(&c, &pid, TurnKind::User, Some("Okay, can you keep going?"), "start_building", json!({"confirmation_quote":"Okay, can you keep going?"})).unwrap_err();
+        assert!(e.contains("does not ask to start building"), "{e}");
+        let e = run(&c, &pid, TurnKind::User, Some("continue"), "start_building", json!({"confirmation_quote":"continue"})).unwrap_err();
+        assert!(e.contains("does not ask to start building"), "{e}");
         let (_, fx) = run(&c, &pid, TurnKind::User, Some("Looks good. Go ahead and start building!"), "start_building", json!({"confirmation_quote":"go ahead and start building"})).unwrap();
         assert_eq!(fx.project_state, Some(ProjectState::Running));
         assert_eq!(db::list_tasks(&c, &pid).unwrap()[0].status, TaskStatus::Queued);

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { api, errText } from "../../api";
-import type { Attachment, Message, ProjectDetail } from "../../types";
+import type { Attachment, Message, MessageAction, ProjectDetail, StopReason } from "../../types";
 import { Markdown, clockTime } from "../common";
 import { AttachmentChip, visionNote } from "./Attachments";
 
@@ -18,6 +18,26 @@ const ACTION_LABEL: Record<string, string> = {
   update_progress_summary: "Updated summary",
   read_attachment: "Read a file",
   search_attachments: "Searched files",
+};
+
+/** Badge text: what was read or searched, not just "Read a file". */
+export function actionText(a: MessageAction): string {
+  const base = ACTION_LABEL[a.name] ?? a.name;
+  if (a.name !== "read_attachment" && a.name !== "search_attachments") return base;
+  if (a.detail) return `${a.name === "read_attachment" ? (a.repeat ? "Skipped read:" : "Read") : (a.repeat ? "Skipped search:" : "Searched")} ${a.detail}`;
+  // Older replies stored only the result text; its first line names the range.
+  const m = a.ok && a.name === "read_attachment" ? /^(A\d+) "([^"]+)".*? lines (\d+)-(\d+) of \d+(, pages? [\d-]+)?/.exec(a.result) : null;
+  if (m) return `Read ${m[1]} "${m[2]}" lines ${m[3] === m[4] ? m[3] : `${m[3]}-${m[4]}`}${m[5] ?? ""}`;
+  return base;
+}
+
+export const STOP_LABEL: Record<StopReason, { text: string; why: string }> = {
+  action_limit: { text: "Action limit", why: "The lead used all file/tool actions allowed for one reply, then answered from what it had read." },
+  repeat_reads: { text: "Stopped repeated reads", why: "The lead asked for content it had already read, so Bench stopped the reads and asked for an answer." },
+  continuation_limit: { text: "Continuation limit", why: "This piece of work was continued the maximum number of times." },
+  output_limit: { text: "Output limit", why: "The reply reached the maximum output tokens set in Settings." },
+  context_limit: { text: "Context limit", why: "There was no room left in the model's context window for more file text, so the lead answered from what fit." },
+  unfinished_read: { text: "Reading not finished", why: "Part of the range the lead asked to read is still unread. Say “continue” to pick up there." },
 };
 
 // Files attached but not yet sent, per project (kept when switching projects).
@@ -232,11 +252,16 @@ function Bubble({ m, atts }: { m: Message; atts: Attachment[] }) {
           {atts.map((a) => <AttachmentChip key={a.id} a={a} />)}
         </div>
       )}
+      {metrics?.stop_reason && STOP_LABEL[metrics.stop_reason] && (
+        <div className={`stop-reason stop-${metrics.stop_reason}`} title={STOP_LABEL[metrics.stop_reason].why} data-testid="stop-reason">
+          {STOP_LABEL[metrics.stop_reason].text}
+        </div>
+      )}
       {m.actions && m.actions.length > 0 && (
         <div className="actions">
           {m.actions.map((a, i) => (
-            <span key={i} className={`action ${a.ok ? "ok" : "rejected"}`} title={a.result}>
-              {a.ok ? "✓" : "✕"} {ACTION_LABEL[a.name] ?? a.name}
+            <span key={i} className={`action ${a.ok ? (a.repeat ? "repeat" : "ok") : "rejected"}`} title={a.result} data-testid="action-badge">
+              {a.ok ? (a.repeat ? "↺" : "✓") : "✕"} {actionText(a)}
               {!a.ok && <span className="action-why">: {a.result}</span>}
             </span>
           ))}

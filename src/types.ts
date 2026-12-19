@@ -34,13 +34,27 @@ export interface Run {
 
 export interface Message {
   id: string; project_id: string; role: "user" | "assistant" | "event" | "error";
-  content: string; actions: { name: string; ok: boolean; result: string }[] | null;
+  content: string; actions: MessageAction[] | null;
   metrics: Metrics | null; created_at: string;
 }
+
+export interface MessageAction {
+  name: string; ok: boolean; result: string;
+  /** Arguments the model sent (newer replies only). */
+  args?: Record<string, unknown> | null;
+  /** e.g. `A1 "spec.pdf" lines 201-400, pages 13-25` (newer replies only). */
+  detail?: string | null;
+  /** True when Bench refused an identical repeat. */
+  repeat?: boolean;
+}
+
+/** Why a lead reply stopped short of a normal finish. */
+export type StopReason = "action_limit" | "repeat_reads" | "continuation_limit" | "output_limit" | "context_limit" | "unfinished_read";
 
 export interface Metrics {
   total_ms?: number | null; load_ms?: number | null; prompt_tokens?: number | null; prompt_ms?: number | null;
   output_tokens?: number | null; output_ms?: number | null; tokens_per_sec?: number | null; model?: string | null;
+  stop_reason?: StopReason | null;
 }
 
 export interface PrdVersion { project_id: string; version: number; content: string; author: string; change_note: string; created_at: string }

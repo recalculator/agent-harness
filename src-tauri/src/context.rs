@@ -19,6 +19,7 @@ fn clip(s: &str, max_tokens: usize) -> String {
 pub const ORCHESTRATOR_BASE: &str = r#"You are the project lead for one software project inside {APP}. You talk with the user (the product owner) and coordinate two Claude Code workers: a builder who implements code and a tester who writes and runs tests.
 
 How to work:
+- If the user asks a question, answer it directly first, citing any file and page/lines you used. A question is not a request to plan or build.
 - Talk naturally and briefly. Understand the user's idea; ask at most a few focused questions when something important is genuinely unclear. Otherwise make reasonable assumptions and state them.
 - Keep the PRD current with the update_prd tool. Break it into small, concrete, testable tasks with upsert_tasks (each with acceptance criteria and dependencies). Prefer 3-8 tasks for a small product.
 - Never claim you assigned, built, or tested something unless a tool call did it. Actions only happen through tools. Do not write tool calls as JSON in your reply text.
@@ -154,7 +155,14 @@ pub fn build(conn: &Connection, input: &ContextInput) -> Result<Vec<ChatMsg>, St
         all_att.iter().filter(|a| msg_links.iter().any(|(m, aid)| m == mid && aid == &a.id)).collect()
     };
     let trigger_atts: Vec<String> = trigger_msg_id.as_deref().map(|t| sent_with(t).iter().map(|a| a.id.clone()).collect()).unwrap_or_default();
-    let att_budget = (remaining * 7 / 20).max(300);
+    // Attachments get 35% of what's left, or more (up to 60%) when the recent
+    // history needs less than the rest; history is never squeezed below its need.
+    let history_need: usize = history
+        .iter()
+        .filter(|m| Some(&m.id) != trigger_msg_id.as_ref() && matches!(m.role.as_str(), "user" | "assistant" | "event"))
+        .map(|m| est_tokens(&clip(&m.content, 600)) + 40)
+        .sum();
+    let att_budget = remaining.saturating_sub(history_need + 200).clamp(remaining * 7 / 20, remaining * 3 / 5).max(300);
     let question = trigger_msg_id.as_deref().and_then(|t| history.iter().find(|m| m.id == t)).map(|m| m.content.clone()).unwrap_or_default();
     let (att_text, images) = attachments_block(conn, &all_att, att_budget, &trigger_atts, &question, input.vision).map_err(dbe)?;
     if !att_text.is_empty() {
@@ -171,6 +179,7 @@ pub fn build(conn: &Connection, input: &ContextInput) -> Result<Vec<ChatMsg>, St
             hist.remove(pos);
         }
     }
+    let mut earlier_reads: Vec<String> = vec![];
     for m in hist.iter().rev() {
         let role = match m.role.as_str() {
             "user" => "user",
@@ -179,6 +188,16 @@ pub fn build(conn: &Connection, input: &ContextInput) -> Result<Vec<ChatMsg>, St
             _ => continue,
         };
         let mut content = if m.role == "event" { format!("[{} event] {}", APP_NAME, m.content) } else { m.content.clone() };
+        // What an earlier reply read goes in the system prompt (below), not in
+        // the reply text: a model imitates such notes instead of reading.
+        if m.role == "assistant" {
+            let read: Vec<String> = m.actions.as_ref().and_then(|a| a.as_array()).map(|a| {
+                a.iter().filter(|x| x["ok"].as_bool() == Some(true) && x["repeat"].as_bool() != Some(true) && matches!(x["name"].as_str(), Some("read_attachment") | Some("search_attachments")))
+                    .filter_map(|x| x["detail"].as_str().map(|d| format!("{} {d}", if x["name"] == "read_attachment" { "read" } else { "searched" })))
+                    .collect()
+            }).unwrap_or_default();
+            earlier_reads.extend(read);
+        }
         let sent: Vec<String> = sent_with(&m.id).iter().map(|a| format!("{} \"{}\"", a.label(), a.name)).collect();
         if !sent.is_empty() {
             content.push_str(&format!("\n[Attached with this message: {}]", sent.join(", ")));
@@ -193,6 +212,12 @@ pub fn build(conn: &Connection, input: &ContextInput) -> Result<Vec<ChatMsg>, St
     }
     picked.reverse();
 
+    let mut system = system;
+    if !earlier_reads.is_empty() {
+        earlier_reads.reverse();
+        earlier_reads.dedup();
+        system.push_str(&format!("\n\nFILE READS IN YOUR EARLIER REPLIES (made by Bench's tools; the text is not repeated here, so read again only what you need): {}", clip(&earlier_reads.join("; "), 300)));
+    }
     let mut msgs = vec![ChatMsg::new("system", system)];
     msgs.extend(picked);
     let mut trigger = input.trigger.to_string();
@@ -229,7 +254,9 @@ fn attachments_block(conn: &Connection, all: &[crate::attachments::Attachment], 
     let mut images = vec![];
     let mut used = 0usize;
     let mut searched = vec![];
-    let per_file_cap = budget / 2;
+    // Share the budget between readable files; a lone file may use all of it.
+    let readable = active.iter().filter(|a| a.status == "ready" && a.kind != "image").count();
+    let per_file_cap = if readable <= 1 { budget } else { budget / 2 };
     for a in &active {
         match a.status.as_str() {
             "processing" => { pending.push(a.describe()); continue; }

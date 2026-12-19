@@ -89,3 +89,46 @@ async fn live_end_to_end() {
     }
     e.shutdown().await;
 }
+
+/// Replays a real conversation copy against the real local model, for tracing
+/// the lead's tool loop. Never touches the user's own data folder.
+///   BENCH_TRACE_DATA=<copy dir with bench.sqlite3> [BENCH_TRACE_OLLAMA=http://127.0.0.1:11535] \
+///   [BENCH_TRACE_FOLLOWUPS="msg1|msg2"] cargo test --release live_lead_trace -- --ignored --nocapture
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore]
+async fn live_lead_trace() {
+    let Ok(dir) = std::env::var("BENCH_TRACE_DATA") else {
+        eprintln!("set BENCH_TRACE_DATA");
+        return;
+    };
+    let dir = PathBuf::from(dir);
+    assert!(!dir.to_string_lossy().contains("Application Support/dev.bench.harness"), "never run on the real data folder");
+    let sink: Sink = Arc::new(|_v: Value| {});
+    let e = Engine::new(db::open(&dir.join("bench.sqlite3")).unwrap(), sink, dir.clone(), crate::claude::resolve_tool_path(), tokio::runtime::Handle::current());
+    if let Ok(u) = std::env::var("BENCH_TRACE_OLLAMA") {
+        let mut s = e.settings();
+        s.ollama_url = u;
+        e.save_settings(s).unwrap();
+    }
+    let pid = e.with_db(|c| db::list_projects(c).map_err(dbe)).unwrap()[0].id.clone();
+    let t0 = std::time::Instant::now();
+    if let (Ok(file), Ok(ask)) = (std::env::var("BENCH_TRACE_ATTACH"), std::env::var("BENCH_TRACE_ASK")) {
+        // Fresh question with a newly attached file instead of replaying.
+        let r = e.add_attachments(&pid, vec![file]).await.unwrap();
+        for _ in 0..400 {
+            if e.list_attachments(&pid).unwrap().iter().all(|a| a.status != "processing") { break; }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let ids: Vec<String> = r.attachments.iter().map(|a| a.id.clone()).collect();
+        e.send_message_with(&pid, &ask, "trace-ask", &ids).unwrap();
+    } else {
+        e.retry_reply(&pid).unwrap();
+    }
+    wait_turns(&e, &pid, 900).await;
+    println!("REPLY 1 ({:?}): {}", t0.elapsed(), last_reply(&e, &pid));
+    for (i, f) in std::env::var("BENCH_TRACE_FOLLOWUPS").unwrap_or_default().split('|').filter(|s| !s.is_empty()).enumerate() {
+        e.send_message(&pid, f, &format!("trace-{i}")).unwrap();
+        wait_turns(&e, &pid, 900).await;
+        println!("REPLY {} to {f:?} ({:?}): {}", i + 2, t0.elapsed(), last_reply(&e, &pid));
+    }
+}

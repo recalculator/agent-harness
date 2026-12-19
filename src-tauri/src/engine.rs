@@ -27,7 +27,7 @@ use tokio_util::sync::CancellationToken;
 
 pub type Sink = Arc<dyn Fn(Value) + Send + Sync>;
 
-const MAX_TOOL_ROUNDS: usize = 6;
+use progress::{MAX_CONTINUATIONS, MAX_TOOL_ROUNDS, STALL_REPEATS};
 const MAX_ACTION_ERRORS: usize = 2;
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -477,6 +477,39 @@ impl Engine {
         let vision = self.model_has_vision(model, settings).await;
         let mut messages = self.with_db(|c| context::build(c, &context::ContextInput { project: &project, workspace_summary: &ws, settings, trigger, trigger_in_history, vision }))?;
         let tools = actions::tool_schemas(kind);
+        // File-reading progress for this reply, and resumable work from a
+        // reply that ran out of action rounds.
+        let checkpoint = if kind == TurnKind::User { self.with_db(|c| Ok(progress::load(c, project_id)))? } else { None };
+        let resuming = checkpoint.clone().filter(|_| progress::is_continue(trigger));
+        let mut goal = trigger.to_string();
+        let mut continuations = 0u32;
+        let mut force_final_now = false;
+        let reads = std::sync::Mutex::new(crate::attachments::ReadLog::default());
+        if let Some(cp) = &resuming {
+            goal = cp.goal.clone();
+            continuations = cp.continuations + 1;
+            let mut l = crate::attachments::ReadLog::with_prior(cp.reads.clone());
+            l.requested = cp.requested.clone();
+            *reads.lock().unwrap() = l;
+            if let Some(sys) = messages.first_mut() {
+                sys.content.push_str(&progress::resume_section(cp));
+            }
+            force_final_now = continuations > MAX_CONTINUATIONS;
+        }
+        // Files whose whole text is in the instructions count as read.
+        {
+            let sys = messages.first().map(|m| m.content.clone()).unwrap_or_default();
+            let active = self.with_db(|c| crate::attachments::list_active(c, project_id).map_err(dbe))?;
+            let mut log = reads.lock().unwrap();
+            for a in active.iter().filter(|a| sys.contains(&format!("<file ref=\"{}\" name=", a.label()))) {
+                log.add_in_context(a);
+            }
+        }
+        // The reply's requests must stay inside the context window with room
+        // for the answer, so no tool result is ever cut off by the model.
+        let window = (settings.num_ctx as usize).saturating_sub(settings.max_output_tokens as usize + 128);
+        let mut stop_reason: Option<&'static str> = None;
+        let mut final_round_reason: Option<String> = None;
         let msg_id = new_id();
         let llm = self.llm.rd().clone();
         let mut content = String::new();
@@ -487,11 +520,38 @@ impl Engine {
         let mut no_tools = false;
 
         self.emit("chat_stream", Some(project_id), json!({ "id": msg_id, "delta": "", "phase": "start" }));
+        let mut last_prompt_tokens: Option<i64> = None;
+        let mut nudges = 0usize;
+        // A premature partial answer, kept only as a fallback after a nudge.
+        let mut interim: Option<String> = None;
         for round in 0..MAX_TOOL_ROUNDS {
+            // The last round is reserved for an answer: tools are switched off
+            // and the model is asked to answer the original request from what
+            // it has read. Repeated no-progress reads move there early.
+            let (repeats, context_full) = { let l = reads.lock().unwrap(); (l.repeats, l.context_full) };
+            let final_round = round + 1 == MAX_TOOL_ROUNDS || repeats >= STALL_REPEATS || context_full || (force_final_now && round == 0);
+            if final_round && round > 0 || force_final_now && round == 0 {
+                let why = if force_final_now {
+                    stop_reason = Some("continuation_limit");
+                    format!("this work has already been continued {MAX_CONTINUATIONS} times.")
+                } else if context_full {
+                    stop_reason = Some("context_limit");
+                    "the context window has no room for more file text.".to_string()
+                } else if repeats >= STALL_REPEATS {
+                    stop_reason = Some("repeat_reads");
+                    "the last file actions repeated earlier ones without new information.".to_string()
+                } else {
+                    stop_reason = Some("action_limit");
+                    format!("the {} file/tool actions available for one reply are used up.", MAX_TOOL_ROUNDS - 1)
+                };
+                final_round_reason = Some(why.clone());
+                let note = progress::final_answer_note(&goal, &reads.lock().unwrap(), &why);
+                messages.push(ChatMsg::new("user", note));
+            }
             let req = ChatRequest {
                 model: model.into(),
                 messages: messages.clone(),
-                tools: if errors > MAX_ACTION_ERRORS || no_tools { vec![] } else { tools.clone() },
+                tools: if errors > MAX_ACTION_ERRORS || no_tools || final_round_reason.is_some() { vec![] } else { tools.clone() },
                 num_ctx: settings.num_ctx,
                 num_predict: settings.max_output_tokens,
                 think: settings.think,
@@ -518,6 +578,21 @@ impl Engine {
                     break;
                 }
             };
+            last_prompt_tokens = resp.metrics.prompt_tokens.or(last_prompt_tokens);
+            // Room left for tool results: from Ollama's own count of this
+            // request plus the reply, or Bench's estimate if none came back.
+            {
+                let used_est: usize = messages.iter().map(|m| context::est_tokens(&m.content) + 8).sum::<usize>() + context::est_tokens(&resp.content);
+                let used_real = resp.metrics.prompt_tokens.map(|p| p as usize + resp.metrics.output_tokens.unwrap_or(0) as usize);
+                // A count far below the estimate means Ollama reported only uncached tokens.
+                let used = match used_real { Some(r) if r * 2 >= used_est => r, _ => used_est };
+                // Keep room for the final-answer note (~250 tokens) and call overhead.
+                let room_tokens = window.saturating_sub(used + 350 + 60 * resp.tool_calls.len());
+                reads.lock().unwrap().room_chars = Some(room_tokens * 3 / resp.tool_calls.len().max(1));
+            }
+            if resp.done_reason.as_deref() == Some("length") {
+                stop_reason = Some("output_limit");
+            }
             for (a, b) in [
                 (&mut metrics_total.prompt_tokens, resp.metrics.prompt_tokens),
                 (&mut metrics_total.output_tokens, resp.metrics.output_tokens),
@@ -532,31 +607,64 @@ impl Engine {
             ] {
                 if let Some(b) = b { *a = Some(a.unwrap_or(0.0) + b); }
             }
-            let text = strip_think(&resp.content);
+            let mut text = strip_bench_notes(&strip_think(&resp.content));
+            if final_round_reason.is_some() {
+                // With tools off, a stray tool-call block in the text is not an answer.
+                if let Some(i) = text.find("<tool_call>") {
+                    text = text[..i].trim().to_string();
+                }
+            }
             if !text.is_empty() {
                 if !content.is_empty() {
                     content.push_str("\n\n");
                 }
                 content.push_str(&text);
             }
-            if resp.tool_calls.is_empty() {
+            // Answered with part of the asked-for range still unread and rounds
+            // to spare: send the model back to read it (bounded).
+            if resp.tool_calls.is_empty() && final_round_reason.is_none() && nudges < progress::MAX_READ_NUDGES && round + 2 < MAX_TOOL_ROUNDS && !no_tools {
+                let nudge = progress::unread_nudge(&reads.lock().unwrap());
+                if let Some(nudge) = nudge {
+                    nudges += 1;
+                    if !text.is_empty() {
+                        // Take this round's partial text back out of the reply.
+                        if let Some(i) = content.rfind(&text) {
+                            content.truncate(i);
+                            content = content.trim_end().to_string();
+                        }
+                        interim = Some(text.clone());
+                    }
+                    messages.push(ChatMsg::new("assistant", resp.content.clone()));
+                    messages.push(ChatMsg::new("user", nudge));
+                    continue;
+                }
+            }
+            if resp.tool_calls.is_empty() || final_round_reason.is_some() {
                 break;
             }
             messages.push(ChatMsg {
                 role: "assistant".into(),
-                content: resp.content.clone(),
+                // The qwen3 template renders an assistant message's text OR its
+                // tool calls, never both; the calls must survive so each tool
+                // result follows the call that produced it.
+                content: String::new(),
                 tool_calls: Some(resp.tool_calls.iter().map(|t| json!({ "function": { "name": t.name, "arguments": t.arguments } })).collect()),
                 tool_name: None,
                 images: None,
             });
             for call in &resp.tool_calls {
+                reads.lock().unwrap().last_detail = None;
                 let outcome = actions::parse(call).and_then(|a| {
-                    self.with_db(|c| actions::apply(&ApplyCtx { conn: c, project_id, turn: kind, latest_user_message: latest_user }, &a)).map(|r| (a, r))
+                    self.with_db(|c| actions::apply(&ApplyCtx { conn: c, project_id, turn: kind, latest_user_message: latest_user, reads: Some(&reads) }, &a)).map(|r| (a, r))
                 });
+                let detail = reads.lock().unwrap().last_detail.take();
                 match outcome {
                     Ok((a, (msg, fx))) => {
-                        action_log.push(json!({ "name": a.name(), "ok": true, "result": msg }));
-                        self.emit("action", Some(project_id), json!({ "name": a.name(), "ok": true, "result": msg }));
+                        // Refused as a repeat, or for lack of context room: nothing new was read.
+                        let repeat = msg.starts_with("ALREADY ") || msg.starts_with("CONTEXT FULL");
+                        let entry = json!({ "name": a.name(), "ok": true, "result": msg, "args": call.arguments, "detail": detail, "repeat": repeat });
+                        action_log.push(entry.clone());
+                        self.emit("action", Some(project_id), entry);
                         if fx.prd_version.is_some() || fx.tasks_changed || fx.project_state.is_some() {
                             self.changed(project_id);
                         }
@@ -573,14 +681,81 @@ impl Engine {
                     }
                     Err(e) => {
                         errors += 1;
-                        action_log.push(json!({ "name": call.name, "ok": false, "result": e }));
-                        self.emit("action", Some(project_id), json!({ "name": call.name, "ok": false, "result": e }));
+                        let entry = json!({ "name": call.name, "ok": false, "result": e, "args": call.arguments, "detail": detail });
+                        action_log.push(entry.clone());
+                        self.emit("action", Some(project_id), entry);
                         messages.push(ChatMsg { role: "tool".into(), content: format!("REJECTED: {e}. Nothing was changed. Fix the arguments or explain to the user."), tool_calls: None, tool_name: Some(call.name.clone()), images: None });
                     }
                 }
             }
-            if round + 1 == MAX_TOOL_ROUNDS {
-                content.push_str("\n\n_(Stopped after the maximum number of action rounds for one reply.)_");
+        }
+
+        // Outcome of this reply's file work: a grounded fallback if the model
+        // said nothing, and a checkpoint when the action limit left real work.
+        if failure.is_none() && kind == TurnKind::User {
+            let log = reads.lock().unwrap();
+            let left = progress::remaining(&log);
+            if content.trim().is_empty() {
+                if let Some(t) = interim.take() {
+                    content = t;
+                }
+            }
+            if content.trim().is_empty() && final_round_reason.is_some() {
+                content = progress::fallback_answer(&goal, &log);
+            }
+            let unfinished = stop_reason.is_none() && !log.requested_unread().is_empty();
+            if unfinished {
+                stop_reason = Some("unfinished_read");
+                final_round_reason = Some("the reply ended before the whole range that was asked for had been read.".into());
+            }
+            let limited = matches!(stop_reason, Some("action_limit") | Some("repeat_reads") | Some("context_limit") | Some("unfinished_read"));
+            let summary = log.summary();
+            if limited && !left.is_empty() {
+                let cp = progress::Checkpoint {
+                    goal: goal.clone(),
+                    reads: log.prior.iter().chain(log.spans.iter()).cloned().collect(),
+                    findings: content.clone(),
+                    remaining: left.clone(),
+                    continuations,
+                    created_at: now(),
+                    requested: log.requested.clone(),
+                };
+                self.with_db(|c| progress::save(c, project_id, &cp).map_err(dbe))?;
+                content.push_str(&format!(
+                    "\n\n_{}: {} Read so far: {}. Not read yet: {}. Say \"continue\" and I'll pick up from the unread part ({} of {MAX_CONTINUATIONS} continuations used)._",
+                    match stop_reason { Some("repeat_reads") => "Stopped repeating reads", Some("context_limit") => "Context limit", Some("unfinished_read") => "Reading not finished", _ => "Action limit" },
+                    final_round_reason.clone().unwrap_or_default(),
+                    if summary.is_empty() { "nothing".into() } else { summary.join("; ") },
+                    left.join("; "),
+                    continuations
+                ));
+            } else {
+                if stop_reason == Some("continuation_limit") {
+                    content.push_str(&format!("\n\n_Continuation limit: this work was continued {MAX_CONTINUATIONS} times, so I answered from what was read instead of reading more. Ask a narrower question to look at a specific part._"));
+                } else if limited {
+                    content.push_str(&format!("\n\n_{}: {} Everything that was read is used above._", match stop_reason { Some("repeat_reads") => "Stopped repeating reads", Some("context_limit") => "Context limit", _ => "Action limit" }, final_round_reason.clone().unwrap_or_default()));
+                }
+                // The work is answered, or a new request replaced it.
+                if checkpoint.is_some() {
+                    self.with_db(|c| progress::clear(c, project_id).map_err(dbe))?;
+                }
+            }
+        }
+        // A dispatch saved while the project isn't running starts nothing; say
+        // so plainly in case the model's text implies otherwise.
+        if failure.is_none() && action_log.iter().any(|a| a["ok"] == true && a["result"].as_str().map(|r| r.contains("Work begins when the user starts the project")).unwrap_or(false)) {
+            let running = self.with_db(|c| Ok(db::get_project(c, project_id).map_err(dbe)?.map(|p| p.state == ProjectState::Running).unwrap_or(false)))?;
+            if !running {
+                content.push_str("\n\n_Bench: nothing is being built yet. Builder guidance was saved; work starts when you click **Start building** or ask the lead to start._");
+            }
+        }
+        if stop_reason == Some("output_limit") && failure.is_none() {
+            content.push_str(&format!("\n\n_Output limit: this reply reached the maximum output length ({} tokens) and may be cut off. You can raise \"Max output tokens\" in Settings._", settings.max_output_tokens));
+        }
+        if let (Some(p), ctx) = (last_prompt_tokens, settings.num_ctx) {
+            if p as f64 >= ctx as f64 * 0.97 && failure.is_none() && stop_reason != Some("context_limit") {
+                content.push_str(&format!("\n\n_Context limit: the request filled the model's context window ({ctx} tokens), so the oldest parts may have been dropped by the model._"));
+                stop_reason = stop_reason.or(Some("context_limit"));
             }
         }
 
@@ -613,7 +788,10 @@ impl Engine {
         if content.trim().is_empty() {
             content = if action_log.is_empty() { "_(no reply)_".into() } else { "Done.".into() };
         }
-        let metrics = serde_json::to_value(&metrics_total).ok();
+        let mut metrics = serde_json::to_value(&metrics_total).ok();
+        if let (Some(Value::Object(m)), Some(r)) = (metrics.as_mut(), stop_reason) {
+            m.insert("stop_reason".into(), json!(r));
+        }
         let m = Message { id: msg_id.clone(), project_id: project_id.into(), role: role.into(), content, actions: if action_log.is_empty() { None } else { Some(Value::Array(action_log)) }, metrics, created_at: now() };
         self.streams.lk().remove(project_id);
         self.with_db(|c| db::insert_message(c, &m, None).map_err(dbe))?;
@@ -650,7 +828,7 @@ impl Engine {
 
     pub fn save_task(self: &Arc<Self>, project_id: &str, spec: actions::TaskSpec) -> Result<String, String> {
         let a = actions::Action::UpsertTasks(vec![spec]);
-        let (msg, fx) = self.with_db(|c| actions::apply(&ApplyCtx { conn: c, project_id, turn: TurnKind::User, latest_user_message: None }, &a))?;
+        let (msg, fx) = self.with_db(|c| actions::apply(&ApplyCtx { conn: c, project_id, turn: TurnKind::User, latest_user_message: None, reads: None }, &a))?;
         if fx.wake_scheduler {
             self.wake.notify_one();
         }
@@ -1621,7 +1799,18 @@ impl Engine {
     }
 }
 
+/// Removes Bench's own bracketed context notes if the model echoes them, so
+/// they can't pose as a record of reads that never happened.
+pub(crate) fn strip_bench_notes(s: &str) -> String {
+    let kept: Vec<&str> = s.lines().filter(|l| {
+        let t = l.trim();
+        !(t.starts_with('[') && t.ends_with(']') && (t.starts_with("[In this reply") || t.starts_with("[Attached with this message") || t.starts_with("[Note from Bench")))
+    }).collect();
+    kept.join("\n").trim().to_string()
+}
+
 pub mod attach;
+pub mod progress;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

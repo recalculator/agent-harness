@@ -107,7 +107,7 @@ fn project(fx: &Fixture, slot: i64, name: &str) -> Project {
 /// Give a project a PRD and tasks directly through the action layer.
 fn plan(fx: &Fixture, pid: &str, tasks: Value) {
     fx.engine.with_db(|c| {
-        let ctx = ApplyCtx { conn: c, project_id: pid, turn: TurnKind::User, latest_user_message: None };
+        let ctx = ApplyCtx { conn: c, project_id: pid, turn: TurnKind::User, latest_user_message: None, reads: None };
         let prd = actions::parse(&crate::ollama::ToolCall { name: "update_prd".into(), arguments: json!({"product_goal":"Todo app","functional_requirements":["add"],"acceptance_criteria":["works"],"definition_of_done":["tests pass"]}) })?;
         actions::apply(&ctx, &prd)?;
         let t = actions::parse(&crate::ollama::ToolCall { name: "upsert_tasks".into(), arguments: json!({"tasks": tasks}) })?;
@@ -1101,4 +1101,359 @@ async fn reattaching_a_file_to_a_later_message_sends_it_with_that_message() {
     assert_eq!(reqs[1].messages.last().unwrap().images.as_ref().map(|v| v.len()), Some(1));
     let links = fx.engine.with_db(|c| att::message_links(c, &p.id).map_err(dbe)).unwrap();
     assert_eq!(links.len(), 2, "chip shown on both messages");
+}
+
+// ---------------- lead file-reading progress ----------------
+
+/// A 1,200-line reference file (too big to inline) with one answer line.
+async fn big_doc(fx: &Fixture, pid: &str) -> String {
+    big_doc_n(fx, pid, 1200).await
+}
+
+async fn big_doc_n(fx: &Fixture, pid: &str, lines: usize) -> String {
+    let path = files_dir(fx).join("handbook.txt");
+    let mut text = String::new();
+    for i in 1..=lines {
+        text.push_str(&if i == 1100 { "ANSWER-LINE: slides are rendered with python-pptx from the template\n".to_string() } else { format!("row {i} filler\n") });
+    }
+    std::fs::write(&path, &text).unwrap();
+    let r = attach(fx, pid, &[&path]).await;
+    r.attachments[0].id.clone()
+}
+
+fn rd(start: i64, end: Option<i64>) -> Result<crate::ollama::ChatResponse, String> {
+    let mut a = json!({"file": "A1", "start_line": start});
+    if let Some(e) = end {
+        a["end_line"] = json!(e);
+    }
+    FakeLlm::tool("read_attachment", a)
+}
+
+fn tool_results(req: &crate::ollama::ChatRequest) -> Vec<String> {
+    req.messages.iter().filter(|m| m.role == "tool").map(|m| m.content.clone()).collect()
+}
+
+/// 16K window and a 2,400-line file: room for five reads, too big to inline.
+fn big_window(fx: &Fixture) {
+    let mut s = fx.engine.settings();
+    s.num_ctx = 16384;
+    fx.engine.save_settings(s).unwrap();
+}
+
+fn checkpoint(fx: &Fixture, pid: &str) -> Option<crate::engine::progress::Checkpoint> {
+    fx.engine.with_db(|c| Ok(crate::engine::progress::load(c, pid))).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn identical_reads_are_not_repeated_and_the_reply_still_answers() {
+    let fx = fixture(vec![rd(1, Some(200)), rd(1, Some(200)), rd(1, Some(200)), FakeLlm::text("From handbook.txt lines 1-200: nothing about slides.")]);
+    let p = project(&fx, 0, "Repeat");
+    let id = big_doc(&fx, &p.id).await;
+    fx.engine.send_message_with(&p.id, "Which library renders slides?", "c1", &[id]).unwrap();
+    wait_turns(&fx, &p.id).await;
+    let reqs = fx.llm.requests.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 4, "stall moves straight to the answer round");
+    let results = tool_results(&reqs[3]);
+    assert!(results[0].contains("L1: row 1 filler") && results[0].contains("L200:"));
+    assert!(results[1].starts_with("OK: ALREADY READ") && !results[1].contains("L1:"), "repeat not executed: {}", results[1]);
+    assert!(results[2].starts_with("OK: ALREADY READ"));
+    assert!(reqs[3].tools.is_empty(), "final round has tools off");
+    let note = &reqs[3].messages.last().unwrap().content;
+    assert!(note.contains("Note from Bench") && note.contains("Which library renders slides?") && note.contains("lines 201-1200"), "{note}");
+    let m = last_msg(&fx, &p.id);
+    assert!(m.content.starts_with("From handbook.txt lines 1-200"), "{}", m.content);
+    assert_eq!(m.metrics.as_ref().unwrap()["stop_reason"], "repeat_reads");
+    let acts = m.actions.unwrap();
+    assert_eq!(acts[1]["repeat"], true);
+    assert_eq!(acts[0]["detail"], "A1 \"handbook.txt\" lines 1-200");
+    assert_eq!(acts[0]["args"]["end_line"], 200, "arguments recorded");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn different_sections_and_backwards_ranges_read_forward_with_results_kept_in_order() {
+    // The exact pattern qwen3:8b produced: end_line stuck at 200 while start_line advances.
+    let fx = fixture(vec![rd(1, Some(200)), rd(201, Some(200)), rd(401, Some(200)), FakeLlm::text("done")]);
+    let p = project(&fx, 0, "Sections");
+    let id = big_doc(&fx, &p.id).await;
+    fx.engine.send_message_with(&p.id, "Skim the handbook.", "c1", &[id]).unwrap();
+    wait_turns(&fx, &p.id).await;
+    let reqs = fx.llm.requests.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 4);
+    let r = tool_results(&reqs[3]);
+    assert!(r[1].contains("lines 201-400") && r[1].contains("L201:") && r[1].contains("L400:") && r[1].contains("end_line 200 was before start_line 201"), "{}", r[1]);
+    assert!(r[2].contains("L401:") && r[2].contains("L600:"));
+    // Protocol: every call is followed by its own result, all kept for later rounds.
+    let roles: Vec<&str> = reqs[3].messages.iter().map(|m| m.role.as_str()).collect();
+    assert_eq!(&roles[roles.len() - 6..], &["assistant", "tool", "assistant", "tool", "assistant", "tool"]);
+    for m in reqs[3].messages.iter().filter(|m| m.role == "assistant" && m.tool_calls.is_some()) {
+        assert!(m.content.is_empty(), "qwen3 template drops tool calls when text is present");
+    }
+    assert!(!reqs[3].tools.is_empty(), "no forced final round for legitimate reads");
+    let m = last_msg(&fx, &p.id);
+    assert_eq!(m.content, "done");
+    assert!(m.metrics.as_ref().unwrap().get("stop_reason").is_none());
+    assert!(checkpoint(&fx, &p.id).is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn action_limit_answers_saves_a_checkpoint_and_continue_resumes_from_it() {
+    let fx = fixture(vec![
+        rd(1, None), rd(201, None), rd(401, None), rd(601, None), rd(801, None),
+        FakeLlm::text("So far (handbook.txt lines 1-1000) nothing names a slide library; lines 1001-2400 are unread."),
+        // "continue": first tries an old range, then reads the unread part, then answers.
+        rd(1, None), rd(1001, None),
+        FakeLlm::text("handbook.txt line 1100: slides are rendered with python-pptx."),
+    ]);
+    let p = project(&fx, 0, "Limit");
+    big_window(&fx);
+    let id = big_doc_n(&fx, &p.id, 2400).await;
+    fx.engine.send_message_with(&p.id, "Which library renders slides?", "c1", &[id]).unwrap();
+    wait_turns(&fx, &p.id).await;
+    let reqs = fx.llm.requests.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 6, "5 tool rounds + 1 reserved answer round");
+    assert!(reqs[5].tools.is_empty());
+    assert!(reqs[5].messages.last().unwrap().content.contains("Which library renders slides?"));
+    let m = last_msg(&fx, &p.id);
+    assert!(m.content.starts_with("So far (handbook.txt lines 1-1000)"), "{}", m.content);
+    assert!(m.content.contains("Action limit") && m.content.contains("Not read yet: A1 \"handbook.txt\" v1 lines 1001-2400") && m.content.contains("continue"), "{}", m.content);
+    assert!(!m.content.contains("Stopped after the maximum"));
+    assert_eq!(m.metrics.as_ref().unwrap()["stop_reason"], "action_limit");
+    let cp = checkpoint(&fx, &p.id).expect("checkpoint saved");
+    assert_eq!(cp.goal, "Which library renders slides?");
+    assert_eq!(cp.reads.len(), 5);
+    assert_eq!(cp.continuations, 0);
+
+    fx.engine.send_message(&p.id, "Okay, can you keep going?", "c2").unwrap();
+    wait_turns(&fx, &p.id).await;
+    let reqs = fx.llm.requests.lock().unwrap().clone();
+    let sys = &reqs[6].messages[0].content;
+    assert!(sys.contains("RESUMING EARLIER WORK") && sys.contains("Original request: \"Which library renders slides?\"") && sys.contains("lines 1-1000") && sys.contains("Not read yet: A1 \"handbook.txt\" v1 lines 1001-2400"), "{sys}");
+    // History also says what the stopped reply read.
+    assert!(reqs[6].messages[0].content.contains("FILE READS IN YOUR EARLIER REPLIES") && reqs[6].messages[0].content.contains("read A1 \"handbook.txt\" lines 1-200"), "earlier reads in the system prompt");
+    assert!(!reqs[6].messages.iter().any(|m| m.role == "assistant" && m.content.contains("Bench's tools returned")), "not in reply text, where the model would imitate it");
+    let r = tool_results(&reqs[8]);
+    assert!(r[0].contains("ALREADY READ IN AN EARLIER REPLY") && !r[0].contains("L1:"), "{}", r[0]);
+    assert!(r[1].contains("L1100: ANSWER-LINE"));
+    let m = last_msg(&fx, &p.id);
+    assert_eq!(m.content, "handbook.txt line 1100: slides are rendered with python-pptx.");
+    assert!(checkpoint(&fx, &p.id).is_none(), "finished work clears the checkpoint");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn continuations_are_bounded_and_a_new_request_drops_the_checkpoint() {
+    let fx = fixture(vec![FakeLlm::text("Answer from lines 1-1000 only; 1001-1200 unread."), FakeLlm::text("Different topic answer.")]);
+    let p = project(&fx, 0, "Bound");
+    let _ = big_doc(&fx, &p.id).await;
+    let cp = crate::engine::progress::Checkpoint { goal: "Which library renders slides?".into(), reads: vec![], findings: "nothing yet".into(), remaining: vec!["A1 \"handbook.txt\" v1 lines 1001-1200".into()], continuations: MAX_CONTINUATIONS, created_at: now(), requested: vec![] };
+    fx.engine.with_db(|c| crate::engine::progress::save(c, &p.id, &cp).map_err(dbe)).unwrap();
+    fx.engine.send_message(&p.id, "continue", "c1").unwrap();
+    wait_turns(&fx, &p.id).await;
+    let reqs = fx.llm.requests.lock().unwrap().clone();
+    assert!(reqs[0].tools.is_empty(), "past the continuation limit the answer round comes first");
+    assert!(reqs[0].messages.last().unwrap().content.contains("Which library renders slides?"));
+    let m = last_msg(&fx, &p.id);
+    assert!(m.content.contains("Continuation limit"));
+    assert_eq!(m.metrics.as_ref().unwrap()["stop_reason"], "continuation_limit");
+    assert!(checkpoint(&fx, &p.id).is_none());
+
+    fx.engine.with_db(|c| crate::engine::progress::save(c, &p.id, &cp).map_err(dbe)).unwrap();
+    fx.engine.send_message(&p.id, "What colour is the logo?", "c2").unwrap();
+    wait_turns(&fx, &p.id).await;
+    let reqs = fx.llm.requests.lock().unwrap().clone();
+    assert!(!reqs[1].messages[0].content.contains("RESUMING"), "a new request is not treated as a continuation");
+    assert!(checkpoint(&fx, &p.id).is_none(), "new request replaces the old work");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_empty_final_answer_reports_what_was_read_instead_of_inventing_one() {
+    let fx = fixture(vec![rd(1, None), rd(201, None), rd(401, None), rd(601, None), rd(801, None), FakeLlm::text("")]);
+    let p = project(&fx, 0, "Empty");
+    big_window(&fx);
+    let id = big_doc_n(&fx, &p.id, 2400).await;
+    fx.engine.send_message_with(&p.id, "Which library renders slides?", "c1", &[id]).unwrap();
+    wait_turns(&fx, &p.id).await;
+    let m = last_msg(&fx, &p.id);
+    assert!(m.content.starts_with("I couldn't produce an answer to \"Which library renders slides?\""), "{}", m.content);
+    assert!(m.content.contains("I read: A1 \"handbook.txt\" v1 lines 1-1000 (of 2400)") && m.content.contains("1001-2400"), "{}", m.content);
+    assert!(!m.content.contains("python-pptx"), "no fabricated answer");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn output_limit_is_labelled_separately_from_the_action_limit() {
+    let fx = fixture(vec![Ok(crate::ollama::ChatResponse { content: "A long answer that was cut".into(), done_reason: Some("length".into()), ..Default::default() })]);
+    let p = project(&fx, 0, "Out");
+    fx.engine.send_message(&p.id, "Write a lot.", "c1").unwrap();
+    wait_turns(&fx, &p.id).await;
+    let m = last_msg(&fx, &p.id);
+    assert!(m.content.contains("Output limit") && !m.content.contains("Action limit"), "{}", m.content);
+    assert_eq!(m.metrics.as_ref().unwrap()["stop_reason"], "output_limit");
+}
+
+#[test]
+fn continue_phrases_are_recognised_and_real_questions_are_not() {
+    use crate::engine::progress::is_continue;
+    for t in ["Okay, can you keep going?", "continue", "Continue please", "go on", "please carry on", "keep reading", "ok proceed"] {
+        assert!(is_continue(t), "{t}");
+    }
+    for t in ["How do I continue the build after it fails in CI with the new runner?", "What does the template say about colours?", "Start building", ""] {
+        assert!(!is_continue(t), "{t}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_file_version_is_not_treated_as_already_read() {
+    let fx = fixture(vec![rd(1, None), FakeLlm::text("v1 read"), FakeLlm::tool("read_attachment", json!({"file": "A2", "start_line": 1})), FakeLlm::text("v2 read")]);
+    let p = project(&fx, 0, "Versions");
+    let path = files_dir(&fx).join("handbook.txt");
+    std::fs::write(&path, (1..=1200).map(|i| format!("row {i} filler\n")).collect::<String>()).unwrap();
+    let id1 = attach(&fx, &p.id, &[&path]).await.attachments[0].id.clone();
+    fx.engine.send_message_with(&p.id, "Read it.", "c1", &[id1]).unwrap();
+    wait_turns(&fx, &p.id).await;
+    std::fs::write(&path, (1..=1200).map(|i| format!("row {i} CHANGED\n")).collect::<String>()).unwrap();
+    let id2 = attach(&fx, &p.id, &[&path]).await.attachments[0].id.clone();
+    fx.engine.send_message_with(&p.id, "Read the new version.", "c2", &[id2]).unwrap();
+    wait_turns(&fx, &p.id).await;
+    let reqs = fx.llm.requests.lock().unwrap().clone();
+    let r = tool_results(&reqs[3]);
+    assert!(r.last().unwrap().contains("L1: row 1 CHANGED"), "new version is read, not refused: {}", r.last().unwrap());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_single_small_file_goes_into_context_whole() {
+    let fx = fixture(vec![FakeLlm::text("ok")]);
+    let p = project(&fx, 0, "Whole");
+    // About 6 KB of text, like the 39-page template PDF's extracted text (5,961 chars).
+    let path = files_dir(&fx).join("template.txt");
+    std::fs::write(&path, (1..=400).map(|i| format!("slide {i} text\n")).collect::<String>()).unwrap();
+    let id = attach(&fx, &p.id, &[&path]).await.attachments[0].id.clone();
+    fx.engine.send_message_with(&p.id, "Can a local model make slides like this?", "c1", &[id]).unwrap();
+    wait_turns(&fx, &p.id).await;
+    let reqs = fx.llm.requests.lock().unwrap().clone();
+    let sys = &reqs[0].messages[0].content;
+    assert!(sys.contains("Read in full") && sys.contains("slide 400 text"), "lone file inlined: {}", &sys[sys.find("REFERENCE").unwrap_or(0)..].chars().take(700).collect::<String>());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reads_never_push_a_request_past_the_context_window() {
+    // Default 8K window: keep reading until Bench refuses for lack of room.
+    let mut script: Vec<_> = (0..5).map(|k| rd(1 + 200 * k, None)).collect();
+    script.push(FakeLlm::text("Answered from what fit."));
+    let fx = fixture(script);
+    let p = project(&fx, 0, "Window");
+    let id = big_doc(&fx, &p.id).await;
+    fx.engine.send_message_with(&p.id, "Which library renders slides?", "c1", &[id]).unwrap();
+    wait_turns(&fx, &p.id).await;
+    let s = fx.engine.settings();
+    let window = (s.num_ctx - s.max_output_tokens) as usize;
+    let reqs = fx.llm.requests.lock().unwrap().clone();
+    for (i, r) in reqs.iter().enumerate() {
+        let est: usize = r.messages.iter().map(|m| context::est_tokens(&m.content) + 8).sum();
+        assert!(est <= window, "request {i} is {est} tokens, over the {window} window");
+    }
+    let last = reqs.last().unwrap();
+    assert!(last.tools.is_empty(), "context full moves to the answer round");
+    assert!(tool_results(last).iter().any(|r| r.contains("CONTEXT FULL")), "a read was refused rather than overflowing");
+    let m = last_msg(&fx, &p.id);
+    assert_eq!(m.content.lines().next().unwrap(), "Answered from what fit.");
+    assert_eq!(m.metrics.as_ref().unwrap()["stop_reason"], "context_limit");
+    assert!(m.content.contains("Not read yet"), "unread part named: {}", m.content);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reading_a_file_that_is_already_in_context_is_refused_and_answered() {
+    let fx = fixture(vec![FakeLlm::tool("read_attachment", json!({"file": "A1", "page": 1, "start_line": 1, "end_line": 400})), FakeLlm::tool("read_attachment", json!({"file": "A1", "start_line": 9})), FakeLlm::text("Per template.txt (in context), slide 400 is the last.")]);
+    let p = project(&fx, 0, "InCtx");
+    let path = files_dir(&fx).join("template.txt");
+    std::fs::write(&path, (1..=400).map(|i| format!("slide {i} text\n")).collect::<String>()).unwrap();
+    let id = attach(&fx, &p.id, &[&path]).await.attachments[0].id.clone();
+    fx.engine.send_message_with(&p.id, "How many slides?", "c1", &[id]).unwrap();
+    wait_turns(&fx, &p.id).await;
+    let reqs = fx.llm.requests.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 3, "two refused reads, then the answer round");
+    let r = tool_results(&reqs[2]);
+    assert!(r[0].contains("ALREADY IN YOUR CONTEXT") && !r[0].contains("L1:"), "{}", r[0]);
+    assert!(reqs[2].tools.is_empty());
+    assert!(reqs[2].messages.last().unwrap().content.contains("template.txt\" v1 lines 1-400"), "note says the whole file was read");
+    let m = last_msg(&fx, &p.id);
+    assert!(m.content.starts_with("Per template.txt"), "{}", m.content);
+    assert!(!m.content.contains("Not read yet"), "nothing is left unread");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dispatch_saved_before_start_is_reported_as_not_building() {
+    let fx = fixture(vec![FakeLlm::tool("dispatch_builder", json!({"key": "T1", "instructions": "do it"})), FakeLlm::text("The feature is now in progress.")]);
+    let p = project(&fx, 0, "NotYet");
+    plan(&fx, &p.id, json!([{"key": "T1", "title": "Thing", "description": "d", "acceptance_criteria": ["works"]}]));
+    fx.engine.send_message(&p.id, "Okay, can you keep going?", "c1").unwrap();
+    wait_turns(&fx, &p.id).await;
+    let m = last_msg(&fx, &p.id);
+    assert!(m.content.contains("nothing is being built yet"), "{}", m.content);
+    assert_ne!(fx.engine.with_db(|c| Ok(db::get_project(c, &p.id).unwrap().unwrap().state)).unwrap(), ProjectState::Running);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unfinished_requested_range_is_named_and_continue_picks_it_up() {
+    // Long lines: one call returns only part of the 300 lines asked for.
+    // The model answers early twice (Bench nudges it back), then stops early
+    // again with rounds exhausted: the rest stays owed for "continue".
+    let fx = fixture(vec![
+        rd(100, Some(400)), FakeLlm::text("Lines 100-177 look ordinary."),
+        FakeLlm::tool("read_attachment", json!({"file": "A1", "start_line": 178, "end_line": 400})), FakeLlm::text("Up to 255 ordinary."),
+        FakeLlm::text("Still ordinary, stopping here."),
+        rd(1, None), FakeLlm::text("All of 100-400 checked."),
+    ]);
+    let p = project(&fx, 0, "Owed");
+    let path = files_dir(&fx).join("long.txt");
+    std::fs::write(&path, (1..=3000).map(|i| format!("line {i} {}\n", "x".repeat(60))).collect::<String>()).unwrap();
+    let id = attach(&fx, &p.id, &[&path]).await.attachments[0].id.clone();
+    fx.engine.send_message_with(&p.id, "Check lines 100 to 400.", "c1", &[id]).unwrap();
+    wait_turns(&fx, &p.id).await;
+    let reqs = fx.llm.requests.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 5, "read, nudge, read, nudge, stop");
+    let r = tool_results(&reqs[1]);
+    assert!(r[0].contains("Of the range you asked for, lines") && r[0].contains("-400 are NOT read yet"), "{}", r[0]);
+    let nudge = &reqs[2].messages.last().unwrap().content;
+    assert!(nudge.contains("Note from Bench") && nudge.contains("have NOT been read") && nudge.contains("start_line=178"), "{nudge}");
+    assert!(reqs[4].messages.last().unwrap().content.contains("have NOT been read"), "second nudge");
+    let m = last_msg(&fx, &p.id);
+    assert!(m.content.starts_with("Still ordinary, stopping here."), "partial texts replaced by the last answer: {}", m.content);
+    assert!(!m.content.contains("Lines 100-177 look ordinary"));
+    assert!(m.content.contains("Reading not finished") && m.content.contains("-400"), "{}", m.content);
+    assert_eq!(m.metrics.as_ref().unwrap()["stop_reason"], "unfinished_read");
+    let cp = checkpoint(&fx, &p.id).unwrap();
+    assert!(cp.remaining[0].ends_with("-400"), "remaining is the requested range, not the whole file: {:?}", cp.remaining);
+    assert!(!cp.requested.is_empty(), "owed range saved");
+    fx.engine.send_message(&p.id, "continue", "c2").unwrap();
+    wait_turns(&fx, &p.id).await;
+    let reqs = fx.llm.requests.lock().unwrap().clone();
+    assert!(reqs[5].messages[0].content.contains("Original request: \"Check lines 100 to 400.\""));
+    // Re-reading line 1 isn't the owed range; answering then is nudged back.
+    assert!(reqs.len() > 7 && reqs[7].messages.last().unwrap().content.contains("have NOT been read"), "owed range survives the continuation");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_continuation_that_reads_nothing_new_keeps_the_owed_range() {
+    // The fabrication seen with qwen3:8b: answering about unread lines.
+    let fx = fixture(vec![
+        rd(100, Some(400)), FakeLlm::text("a"), FakeLlm::text("b"), FakeLlm::text("c"),
+        FakeLlm::text("Lines 178-400 also follow the same pattern."), FakeLlm::text("x"), FakeLlm::text("y"),
+    ]);
+    let p = project(&fx, 0, "Fab");
+    let path = files_dir(&fx).join("long.txt");
+    std::fs::write(&path, (1..=3000).map(|i| format!("line {i} {}\n", "x".repeat(60))).collect::<String>()).unwrap();
+    let id = attach(&fx, &p.id, &[&path]).await.attachments[0].id.clone();
+    fx.engine.send_message_with(&p.id, "Check lines 100 to 400.", "c1", &[id]).unwrap();
+    wait_turns(&fx, &p.id).await;
+    fx.engine.send_message(&p.id, "keep going", "c2").unwrap();
+    wait_turns(&fx, &p.id).await;
+    let m = last_msg(&fx, &p.id);
+    assert!(m.content.contains("Reading not finished") && m.content.contains("Not read yet: A1 \"long.txt\" v1 lines 178-400"), "unread lines still flagged: {}", m.content);
+    assert!(checkpoint(&fx, &p.id).is_some(), "owed work not dropped");
+}
+
+#[test]
+fn echoed_bench_notes_are_removed_from_replies() {
+    let s = "Lines 2131-2195 are boilerplate.\n[In this reply Bench's tools returned: read A2 \"x.txt\" lines 2131-2195]";
+    assert_eq!(crate::engine::strip_bench_notes(s), "Lines 2131-2195 are boilerplate.");
+    assert_eq!(crate::engine::strip_bench_notes("[a normal bracket] stays"), "[a normal bracket] stays");
 }
