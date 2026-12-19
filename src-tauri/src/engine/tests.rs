@@ -305,7 +305,14 @@ async fn stop_run_cancels_tree_and_pauses_project() {
     script(&fx, "builder", 1, &[init("b")], Some(&format!("echo '{}'\n(while true; do date >> '{}'; sleep 0.1; done) &\nsleep 60", init("b"), marker.display())));
     fx.engine.start_building(&p.id).unwrap();
     fx.engine.tick().unwrap();
-    tokio::time::sleep(Duration::from_millis(1500)).await;
+    // Wait for the real condition (pid recorded and the detached writer running), not a fixed delay.
+    for _ in 0..200 {
+        let has_pid = fx.engine.with_db(|c| db::active_runs(c).map_err(dbe)).unwrap().iter().any(|r| r.pid.is_some());
+        if has_pid && std::fs::metadata(&marker).map(|m| m.len() > 0).unwrap_or(false) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     fx.engine.stop_run(&p.id).unwrap();
     wait_idle(&fx).await;
     let l1 = std::fs::metadata(&marker).map(|m| m.len()).unwrap_or(0);
