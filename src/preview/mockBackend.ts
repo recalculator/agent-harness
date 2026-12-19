@@ -119,6 +119,7 @@ export async function invoke(cmd: string, args: Record<string, any> = {}): Promi
       emit("project_changed", args.projectId);
       return null;
     }
+    case "retry_reply": throw new Error("Preview mode: no local model is connected.");
     case "get_run_events": return [];
     case "get_prd_version": return null;
     default: return null;

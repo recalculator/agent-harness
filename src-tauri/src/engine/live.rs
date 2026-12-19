@@ -44,7 +44,7 @@ async fn live_end_to_end() {
             println!("  · {}", v["payload"]["text"].as_str().or(v["payload"]["line"].as_str()).unwrap_or(""));
         }
     });
-    let e = Engine::new(db::open(&data.path().join("live.sqlite3")).unwrap(), sink, data.path().into(), crate::claude::resolve_tool_path());
+    let e = Engine::new(db::open(&data.path().join("live.sqlite3")).unwrap(), sink, data.path().into(), crate::claude::resolve_tool_path(), tokio::runtime::Handle::current());
     let mut s = e.settings();
     s.model = Some(std::env::var("BENCH_LIVE_MODEL").unwrap_or("qwen3:8b".into()));
     s.claude_model = Some(std::env::var("BENCH_LIVE_CLAUDE_MODEL").unwrap_or("haiku".into()));

@@ -106,6 +106,8 @@ export interface ProjectDetail {
   prd_versions: PrdVersion[]; tasks: Task[]; runs: Run[]; evidence: Evidence[];
   questions: Question[]; decisions: Decision[]; activity: Activity[];
   orchestrator_busy: boolean; orchestrator_pending: number; waiting: Waiting | null;
+  /** The reply streaming right now, if any (so a reopened workspace shows it). */
+  streaming?: { id: string; text: string } | null;
 }
 
 export interface Settings {

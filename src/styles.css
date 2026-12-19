@@ -304,3 +304,5 @@ input:focus, textarea:focus, select:focus { outline: 2px solid rgba(232, 149, 74
 .tab-body .btn:not(.btn-primary):not(.btn-danger), .chat .btn:not(.btn-primary):not(.btn-danger) { background: var(--paper-2); color: var(--ink); border-color: var(--line); box-shadow: 0 1px 0 var(--line); }
 .tab-body .btn:not(.btn-primary):not(.btn-danger):hover:not(:disabled), .chat .btn:not(.btn-primary):not(.btn-danger):hover:not(:disabled) { background: var(--paper-3); }
 .tab-body .btn-danger { color: #fff; }
+
+.retry-row { font-style: normal; display: flex; align-items: center; gap: 8px; }

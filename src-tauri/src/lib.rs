@@ -60,9 +60,40 @@ fn remove_project(state: tauri::State<AppState>, project_id: String) -> Res<()> 
     eng(&state).remove_project(&project_id)
 }
 
+/// Test-only reporting channel for the native UI driver. Does nothing unless
+/// BENCH_UI_REPORT is set in the app's environment.
+#[tauri::command]
+fn ui_test_report(line: String) -> Res<()> {
+    let Ok(path) = std::env::var("BENCH_UI_REPORT") else { return Err("not in UI test mode".into()) };
+    use std::io::Write;
+    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path).map_err(|e| e.to_string())?;
+    writeln!(f, "{} {}", chrono::Local::now().format("%H:%M:%S%.3f"), line.replace('\n', " ")).map_err(|e| e.to_string())
+}
+
+/// Panics anywhere (including inside native callbacks, where they abort the
+/// process) are written to <data dir>/bench.log, because Finder launches have
+/// no visible stderr.
+fn install_panic_log(data_dir: &std::path::Path) {
+    let log = data_dir.join("bench.log");
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        use std::io::Write;
+        let thread = std::thread::current().name().unwrap_or("unnamed").to_string();
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&log) {
+            let _ = writeln!(f, "{} PANIC thread={thread}: {info}\n{}", chrono::Local::now().to_rfc3339(), std::backtrace::Backtrace::force_capture());
+        }
+        prev(info);
+    }));
+}
+
 #[tauri::command]
 fn send_message(state: tauri::State<AppState>, project_id: String, text: String, client_id: String) -> Res<model::Message> {
     eng(&state).send_message(&project_id, &text, &client_id)
+}
+
+#[tauri::command]
+fn retry_reply(state: tauri::State<AppState>, project_id: String) -> Res<()> {
+    eng(&state).retry_reply(&project_id)
 }
 
 #[tauri::command]
@@ -202,8 +233,13 @@ pub fn run() {
         }))
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
-            let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+            // BENCH_DATA_DIR lets tests run the real app against a copy of the data.
+            let data_dir = match std::env::var_os("BENCH_DATA_DIR") {
+                Some(d) => std::path::PathBuf::from(d),
+                None => app.path().app_data_dir().map_err(|e| e.to_string())?,
+            };
             std::fs::create_dir_all(&data_dir)?;
+            install_panic_log(&data_dir);
             // Second guard besides the single-instance plugin: an exclusive lock
             // on the data directory so two processes can never run one queue.
             let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(data_dir.join(config::LOCK_FILE))?;
@@ -216,7 +252,7 @@ pub fn run() {
                 let _ = handle.emit(config::EVENT_CHANNEL, v);
             });
             let tool_path = claude::resolve_tool_path();
-            let engine = Engine::new(conn, sink, data_dir, tool_path);
+            let engine = Engine::new(conn, sink, data_dir, tool_path, tauri::async_runtime::handle().inner().clone());
             if let Ok(n) = engine.recover() {
                 if n > 0 {
                     eprintln!("recovered {n} interrupted run(s)");
@@ -226,6 +262,20 @@ pub fn run() {
             tauri::async_runtime::spawn(async move { e2.start_scheduler() });
             app.manage(AppState { engine, _lock: lock });
             Ok(())
+        })
+        .on_page_load(|webview, payload| {
+            if payload.event() != tauri::webview::PageLoadEvent::Finished {
+                return;
+            }
+            if let Ok(path) = std::env::var("BENCH_UI_SCRIPT") {
+                match std::fs::read_to_string(&path) {
+                    Ok(scenario) => {
+                        let js = format!("{}\n;(async () => {{ await new Promise(r => setTimeout(r, 800)); {} }})();", include_str!("../automation/driver.js"), scenario);
+                        let _ = webview.eval(js);
+                    }
+                    Err(e) => eprintln!("BENCH_UI_SCRIPT unreadable: {e}"),
+                }
+            }
         })
         .on_window_event(move |window, event| {
             // Closing the main window quits: owned work is cancelled and saved
@@ -246,7 +296,7 @@ pub fn run() {
             get_dashboard, get_project, configure_project, inspect_folder, update_project, remove_project,
             send_message, stop_generation, save_prd, get_prd_version, save_task, cancel_task, retry_task,
             start_building, pause_project, resume_project, stop_run, pause_all, resume_all, stop_all,
-            resume_claude, get_run_events, get_settings, save_settings, export_project, diagnostics
+            resume_claude, get_run_events, get_settings, save_settings, export_project, diagnostics, ui_test_report, retry_reply
         ])
         .build(tauri::generate_context!())
         .expect("error while building app");

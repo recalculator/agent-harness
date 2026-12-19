@@ -55,6 +55,7 @@ export const api = {
   removeProject: (projectId: string) => call<void>("remove_project", { projectId }),
   sendMessage: (projectId: string, text: string, clientId: string) => call<Message>("send_message", { projectId, text, clientId }),
   stopGeneration: (projectId: string) => call<void>("stop_generation", { projectId }),
+  retryReply: (projectId: string) => call<void>("retry_reply", { projectId }),
   savePrd: (projectId: string, content: string, note: string) => call<number>("save_prd", { projectId, content, note }),
   prdVersion: (projectId: string, version: number) => call<PrdVersion | null>("get_prd_version", { projectId, version }),
   saveTask: (projectId: string, task: TaskSpec) => call<string>("save_task", { projectId, task }),

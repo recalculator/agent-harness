@@ -29,7 +29,11 @@ export function Workspace({ projectId, onBack, onError, onToast, subscribe }: {
 
   const load = useCallback(async () => {
     try {
-      setD(await api.project(projectId));
+      const detail = await api.project(projectId);
+      setD(detail);
+      // Opened mid-reply: show what was already written (the longer copy wins).
+      const snap = detail.streaming;
+      if (snap) setStream((s) => (s && s.id === snap.id && s.text.length >= snap.text.length ? s : { id: snap.id, text: snap.text }));
     } catch (e) {
       onError(errText(e));
     }

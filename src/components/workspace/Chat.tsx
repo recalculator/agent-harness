@@ -29,6 +29,21 @@ export function Chat({ detail, stream, onError }: { detail: ProjectDetail; strea
   const p = detail.project;
   const generating = detail.orchestrator_busy || !!stream;
   const queued = detail.orchestrator_pending > 0 && !detail.orchestrator_busy;
+  const [retrying, setRetrying] = useState(false);
+  // The latest message still has no reply (model error, stop, or app restart).
+  const lastReal = [...detail.messages].reverse().find((m) => m.role !== "event");
+  const canRetry = !generating && detail.orchestrator_pending === 0 && !!lastReal && (lastReal.role === "user" || lastReal.role === "error");
+  const retry = async () => {
+    if (retrying) return;
+    setRetrying(true);
+    try {
+      await api.retryReply(p.id);
+    } catch (e) {
+      onError(errText(e));
+    } finally {
+      setRetrying(false);
+    }
+  };
 
   useEffect(() => {
     const el = list.current;
@@ -74,6 +89,12 @@ export function Chat({ detail, stream, onError }: { detail: ProjectDetail; strea
         )}
         {generating && !stream?.text && <div className="msg-system typing">Lead is thinking…</div>}
         {queued && <div className="msg-system">Waiting for the local model (another project is using it)…</div>}
+        {canRetry && (
+          <div className="msg-system retry-row">
+            {lastReal!.role === "user" ? "This message has no reply yet." : "The last reply failed."}{" "}
+            <button className="btn btn-small" onClick={retry} disabled={retrying} data-testid="retry-reply">Retry</button>
+          </div>
+        )}
       </div>
       {detail.questions.length > 0 && (
         <div className="questions">

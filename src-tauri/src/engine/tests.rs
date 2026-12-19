@@ -502,3 +502,135 @@ async fn missing_claude_blocks_with_guidance() {
     assert!(e.claude_exe().unwrap_err().contains("not an executable"));
     let _ = fx.events.lock().unwrap().len();
 }
+
+// ---------- Regression: sending a chat message crashed the desktop app ----------
+// Tauri runs synchronous commands on the macOS main thread, which has no Tokio
+// runtime context. `send_message` spawned the lead's turn with `tokio::spawn`,
+// which panicked there ("no reactor running") inside a native callback and
+// aborted the process. These calls now come from a plain OS thread to match.
+
+fn messages(fx: &Fixture, pid: &str) -> Vec<Message> {
+    fx.engine.with_db(|c| db::list_messages(c, pid, 100).map_err(dbe)).unwrap()
+}
+
+fn last_msg(fx: &Fixture, pid: &str) -> Message {
+    messages(fx, pid).into_iter().filter(|m| m.role != "event").last().unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn chat_commands_work_from_a_thread_without_tokio_context() {
+    let fx = fixture(vec![FakeLlm::text("Hello! What would you like to build?"), FakeLlm::text("Updated.")]);
+    let p = project(&fx, 0, "NoRuntime");
+    let (e, pid) = (fx.engine.clone(), p.id.clone());
+    // Exactly what Tauri does for a sync command: call from a non-runtime thread.
+    let r = std::thread::spawn(move || e.send_message(&pid, "Hi", "c-1").map(|_| ())).join();
+    assert!(r.is_ok(), "send_message panicked outside a runtime context");
+    assert!(r.unwrap().is_ok());
+    wait_turns(&fx, &p.id).await;
+    let m = last_msg(&fx, &p.id);
+    assert_eq!(m.role, "assistant");
+    assert!(m.content.contains("What would you like"));
+
+    // Saving an edited PRD also starts a lead turn from a sync command.
+    let (e, pid) = (fx.engine.clone(), p.id.clone());
+    let r = std::thread::spawn(move || e.save_prd(&pid, "# PRD\n\n## Product goal\nNotes", "edit").map(|_| ())).join();
+    assert!(r.is_ok() && r.unwrap().is_ok(), "save_prd panicked outside a runtime context");
+    wait_turns(&fx, &p.id).await;
+    assert_eq!(last_msg(&fx, &p.id).content, "Updated.");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn model_error_keeps_message_releases_state_and_retry_replies_once() {
+    let fx = fixture(vec![Err(crate::ollama::INTERRUPTED.to_string()), FakeLlm::text("Hi again.")]);
+    let p = project(&fx, 0, "Retry");
+    fx.engine.send_message(&p.id, "Hi", "c-1").unwrap();
+    wait_turns(&fx, &p.id).await;
+    let m = last_msg(&fx, &p.id);
+    assert_eq!(m.role, "error");
+    assert!(m.content.contains("closed before the reply finished"));
+    let d = fx.engine.project_detail(&p.id).unwrap();
+    assert_eq!(d["orchestrator_busy"], false);
+    assert_eq!(d["orchestrator_pending"], 0);
+    assert!(d["streaming"].is_null(), "no stuck streaming bubble");
+    assert_eq!(fx.engine.inference.read().unwrap().available_permits(), 1, "inference permit released");
+
+    fx.engine.retry_reply(&p.id).unwrap();
+    wait_turns(&fx, &p.id).await;
+    let msgs = messages(&fx, &p.id);
+    assert_eq!(msgs.iter().filter(|m| m.role == "user").count(), 1, "retry never duplicates the user's message");
+    assert_eq!(last_msg(&fx, &p.id).content, "Hi again.");
+    // The retried request carried the original message exactly once.
+    let reqs = fx.llm.requests.lock().unwrap();
+    let last = reqs.last().unwrap();
+    assert_eq!(last.messages.iter().filter(|m| m.content == "Hi").count(), 1);
+    drop(reqs);
+    assert!(fx.engine.retry_reply(&p.id).unwrap_err().contains("already has a reply"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn panic_inside_a_turn_is_contained_and_app_stays_usable() {
+    let fx = fixture(vec![FakeLlm::text("__PANIC__"), FakeLlm::text("Recovered fine.")]);
+    let p = project(&fx, 0, "Panic");
+    fx.engine.send_message(&p.id, "Hi", "c-1").unwrap();
+    wait_turns(&fx, &p.id).await;
+    let m = last_msg(&fx, &p.id);
+    assert_eq!(m.role, "error");
+    assert!(m.content.contains("internal error") && m.content.contains("Retry"));
+    let d = fx.engine.project_detail(&p.id).unwrap();
+    assert_eq!(d["orchestrator_busy"], false);
+    assert_eq!(fx.engine.inference.read().unwrap().available_permits(), 1);
+    // The next message works normally.
+    fx.engine.send_message(&p.id, "Are you there?", "c-2").unwrap();
+    wait_turns(&fx, &p.id).await;
+    assert_eq!(last_msg(&fx, &p.id).content, "Recovered fine.");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retry_after_partial_turn_does_not_duplicate_tasks() {
+    let tasks = json!({"tasks":[{"key":"T1","title":"Reject empty notes","acceptance_criteria":["empty note rejected"]}]});
+    let prd = json!({"product_goal":"Notes","functional_requirements":["reject empty"],"acceptance_criteria":["empty rejected"],"definition_of_done":["tests pass"]});
+    let fx = fixture(vec![
+        FakeLlm::tool("update_prd", prd),
+        FakeLlm::tool("upsert_tasks", tasks.clone()),
+        Err(crate::ollama::INTERRUPTED.to_string()),
+        FakeLlm::tool("upsert_tasks", tasks),
+        FakeLlm::text("Task T1 is ready."),
+    ]);
+    let p = project(&fx, 0, "NoDup");
+    fx.engine.send_message(&p.id, "Plan a task to reject empty notes", "c-1").unwrap();
+    wait_turns(&fx, &p.id).await;
+    assert_eq!(last_msg(&fx, &p.id).role, "error");
+    fx.engine.retry_reply(&p.id).unwrap();
+    wait_turns(&fx, &p.id).await;
+    let ts = fx.engine.with_db(|c| db::list_tasks(c, &p.id).map_err(dbe)).unwrap();
+    assert_eq!(ts.len(), 1, "same task key upserted, not duplicated");
+    assert_eq!(last_msg(&fx, &p.id).content, "Task T1 is ready.");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn model_without_tool_support_falls_back_to_plain_chat() {
+    let fx = fixture(vec![Err(crate::ollama::http_error(400, r#"{"error":"registry.ollama.ai/library/gemma2:9b does not support tools"}"#, "gemma2:9b")), FakeLlm::text("Hello.")]);
+    let p = project(&fx, 0, "NoTools");
+    fx.engine.send_message(&p.id, "Hi", "c-1").unwrap();
+    wait_turns(&fx, &p.id).await;
+    let m = last_msg(&fx, &p.id);
+    assert_eq!(m.role, "assistant");
+    assert!(m.content.contains("does not support tool calling") && m.content.ends_with("Hello."));
+    let reqs = fx.llm.requests.lock().unwrap();
+    assert!(!reqs[0].tools.is_empty() && reqs[1].tools.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn missing_model_setting_gives_clear_error_not_crash() {
+    let fx = fixture(vec![]);
+    let mut s = fx.engine.settings();
+    s.model = None; // the state the reporting user's saved settings were in
+    fx.engine.save_settings(s).unwrap();
+    let p = project(&fx, 0, "NoModel");
+    let (e, pid) = (fx.engine.clone(), p.id.clone());
+    assert!(std::thread::spawn(move || e.send_message(&pid, "Hi", "c-1").map(|_| ())).join().unwrap().is_ok());
+    wait_turns(&fx, &p.id).await;
+    let m = last_msg(&fx, &p.id);
+    assert_eq!(m.role, "error");
+    assert!(m.content.contains("No local model selected"));
+}

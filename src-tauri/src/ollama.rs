@@ -117,6 +117,25 @@ pub fn parse_metrics(done: &Value) -> Metrics {
     }
 }
 
+pub const INTERRUPTED: &str = "the connection to Ollama closed before the reply finished";
+pub const NO_TOOLS: &str = "does not support tools";
+
+/// Turn an Ollama HTTP error body into a message a person can act on.
+pub fn http_error(status: u16, body: &str, model: &str) -> String {
+    let detail = serde_json::from_str::<Value>(body)
+        .ok()
+        .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(String::from))
+        .unwrap_or_else(|| crate::claude::stream::truncate(body.trim(), 300));
+    let lower = detail.to_lowercase();
+    if status == 404 || (lower.contains("model") && lower.contains("not found")) {
+        return format!("the model \"{model}\" is not installed in Ollama. Choose an installed model in Settings, or install it with `ollama pull {model}`.");
+    }
+    if lower.contains(NO_TOOLS) {
+        return format!("the model \"{model}\" {NO_TOOLS}");
+    }
+    format!("Ollama returned HTTP {status}: {detail}")
+}
+
 pub fn parse_tool_calls(msg: &Value) -> Vec<ToolCall> {
     msg.get("tool_calls")
         .and_then(|t| t.as_array())
@@ -254,9 +273,9 @@ impl LlmProvider for Ollama {
                 r = send => r.map_err(|e| self.unreachable(e))?,
             };
             if !resp.status().is_success() {
-                let status = resp.status();
+                let status = resp.status().as_u16();
                 let text = resp.text().await.unwrap_or_default();
-                return Err(format!("Ollama returned {status}: {}", crate::claude::stream::truncate(&text, 400)));
+                return Err(http_error(status, &text, &req.model));
             }
             let mut stream = resp.bytes_stream();
             let mut buf = crate::claude::stream::LineBuffer::default();
@@ -291,9 +310,13 @@ impl LlmProvider for Ollama {
                     Err(_) => return Err("Ollama stopped responding for 5 minutes".into()),
                     Ok(None) => {
                         if let Some(l) = buf.finish() {
-                            handle(&l, &mut out)?;
+                            if handle(&l, &mut out)? {
+                                return Ok(out);
+                            }
                         }
-                        break;
+                        // The body ended without Ollama's final "done" record:
+                        // the reply was cut off, so never treat it as complete.
+                        return Err(INTERRUPTED.into());
                     }
                     Ok(Some(Err(e))) => return Err(format!("Ollama stream error: {e}")),
                     Ok(Some(Ok(bytes))) => {
@@ -305,7 +328,6 @@ impl LlmProvider for Ollama {
                     }
                 }
             }
-            Ok(out)
         })
     }
 }
@@ -342,6 +364,9 @@ impl LlmProvider for FakeLlm {
         Box::pin(async move {
             self.requests.lock().unwrap().push(req);
             let r = self.responses.lock().unwrap().pop_front().unwrap_or_else(|| FakeLlm::text("(no more scripted responses)"));
+            if matches!(&r, Ok(resp) if resp.content == "__PANIC__") {
+                panic!("scripted provider panic");
+            }
             if let Ok(resp) = &r {
                 if !resp.content.is_empty() {
                     on_delta(&resp.content);
@@ -372,5 +397,117 @@ mod tests {
         assert_eq!(calls.len(), 2);
         assert_eq!(calls[0].arguments["markdown"], "# x");
         assert_eq!(calls[1].arguments["text"], "t");
+    }
+}
+
+/// The real HTTP client against a local fake server that writes the response
+/// in deliberately awkward fragments.
+#[cfg(test)]
+mod http_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// Serve one request: reply with `status`/`body_parts` (each part written
+    /// and flushed separately), then close the connection.
+    async fn serve_once(status: &'static str, parts: Vec<Vec<u8>>) -> String {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut s, _) = l.accept().await.unwrap();
+            let mut req = Vec::new();
+            let mut buf = [0u8; 8192];
+            // Read headers and the full JSON body so the client is not reset.
+            loop {
+                let n = s.read(&mut buf).await.unwrap();
+                req.extend_from_slice(&buf[..n]);
+                if let Some(h) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&req[..h]).to_lowercase();
+                    let len = head.lines().find_map(|l| l.strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap())).unwrap_or(0);
+                    if req.len() >= h + 4 + len { break; }
+                }
+                if n == 0 { break; }
+            }
+            s.write_all(format!("HTTP/1.1 {status}\r\nContent-Type: application/x-ndjson\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+            for p in parts {
+                s.write_all(&p).await.unwrap();
+                s.flush().await.unwrap();
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    fn req() -> ChatRequest {
+        ChatRequest { model: "qwen3:8b".into(), messages: vec![ChatMsg::new("user", "Hi")], tools: vec![], num_ctx: 8192, num_predict: 64, think: false, keep_alive: "5m".into() }
+    }
+
+    async fn chat(base: &str) -> (Result<ChatResponse, String>, String) {
+        let mut seen = String::new();
+        let r = {
+            let mut on = |d: &str| seen.push_str(d);
+            Ollama::new(base).chat(req(), &mut on, CancellationToken::new()).await
+        };
+        (r, seen)
+    }
+
+    #[tokio::test]
+    async fn chunks_split_across_reads_including_inside_utf8() {
+        let full = "{\"message\":{\"role\":\"assistant\",\"content\":\"Caf\u{e9} \"},\"done\":false}\n{\"message\":{\"role\":\"assistant\",\"content\":\"ready\"},\"done\":false}\n{\"done\":true,\"done_reason\":\"stop\",\"eval_count\":3,\"eval_duration\":1000000}\n".as_bytes().to_vec();
+        let e_acute = full.iter().position(|b| *b == 0xC3).unwrap();
+        // Split mid-JSON, between the two bytes of "é", and mid-line again.
+        let cuts = [7, e_acute + 1, e_acute + 9, full.len() - 20];
+        let mut parts = vec![];
+        let mut last = 0;
+        for c in cuts { parts.push(full[last..c].to_vec()); last = c; }
+        parts.push(full[last..].to_vec());
+        let base = serve_once("200 OK", parts).await;
+        let (r, seen) = chat(&base).await;
+        let r = r.unwrap();
+        assert_eq!(r.content, "Café ready");
+        assert_eq!(seen, "Café ready");
+        assert_eq!(r.done_reason.as_deref(), Some("stop"));
+        assert_eq!(r.metrics.output_tokens, Some(3));
+    }
+
+    #[tokio::test]
+    async fn stream_closed_before_done_is_an_error_not_a_reply() {
+        let base = serve_once("200 OK", vec![b"{\"message\":{\"content\":\"Half a sen\"},\"done\":false}\n".to_vec()]).await;
+        let (r, seen) = chat(&base).await;
+        assert_eq!(r.unwrap_err(), INTERRUPTED);
+        assert_eq!(seen, "Half a sen", "partial text was still shown while streaming");
+    }
+
+    #[tokio::test]
+    async fn missing_model_is_explained() {
+        let base = serve_once("404 Not Found", vec![br#"{"error":"model 'qwen3.5:9b' not found"}"#.to_vec()]).await;
+        let err = chat(&base).await.0.unwrap_err();
+        assert!(err.contains("not installed in Ollama") && err.contains("Settings"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn tools_unsupported_is_detected() {
+        let base = serve_once("400 Bad Request", vec![br#"{"error":"registry.ollama.ai/library/gemma2:9b does not support tools"}"#.to_vec()]).await;
+        assert!(chat(&base).await.0.unwrap_err().contains(NO_TOOLS));
+    }
+
+    #[tokio::test]
+    async fn invalid_response_is_an_error() {
+        let base = serve_once("200 OK", vec![b"<html>proxy error</html>\n".to_vec()]).await;
+        assert!(chat(&base).await.0.unwrap_err().contains("bad Ollama chunk"));
+    }
+
+    #[tokio::test]
+    async fn error_record_mid_stream_is_reported() {
+        let base = serve_once("200 OK", vec![b"{\"message\":{\"content\":\"Hel\"},\"done\":false}\n{\"error\":\"model runner has unexpectedly stopped\"}\n".to_vec()]).await;
+        assert!(chat(&base).await.0.unwrap_err().contains("unexpectedly stopped"));
+    }
+
+    #[tokio::test]
+    async fn ollama_not_running_is_explained() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        drop(l); // nothing listens here now
+        let err = chat(&format!("http://127.0.0.1:{port}")).await.0.unwrap_err();
+        assert!(err.contains("not reachable") && err.contains("ollama serve"), "{err}");
     }
 }

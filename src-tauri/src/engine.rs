@@ -72,6 +72,36 @@ pub struct Engine {
     /// Tests use a provider that is not rebuilt from settings.
     fixed_llm: bool,
     ws_cache: Mutex<HashMap<String, (std::time::Instant, String)>>,
+    /// Tokio runtime all background work is spawned on. Tauri runs synchronous
+    /// commands on the macOS main thread, which has no runtime context, so a
+    /// bare `tokio::spawn` there panics and aborts the whole app.
+    rt: tokio::runtime::Handle,
+    /// The reply currently streaming per project (message id, text so far), so a
+    /// workspace opened mid-reply shows what was already written.
+    streams: Mutex<HashMap<String, (String, String)>>,
+}
+
+/// Mutex access that survives poisoning: one panicking task must not make
+/// every later call panic too.
+trait LockExt<T> {
+    fn lk(&self) -> std::sync::MutexGuard<'_, T>;
+}
+impl<T> LockExt<T> for Mutex<T> {
+    fn lk(&self) -> std::sync::MutexGuard<'_, T> {
+        self.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+trait RwExt<T> {
+    fn rd(&self) -> std::sync::RwLockReadGuard<'_, T>;
+    fn wr(&self) -> std::sync::RwLockWriteGuard<'_, T>;
+}
+impl<T> RwExt<T> for RwLock<T> {
+    fn rd(&self) -> std::sync::RwLockReadGuard<'_, T> {
+        self.read().unwrap_or_else(|e| e.into_inner())
+    }
+    fn wr(&self) -> std::sync::RwLockWriteGuard<'_, T> {
+        self.write().unwrap_or_else(|e| e.into_inner())
+    }
 }
 
 fn dbe(e: rusqlite::Error) -> String {
@@ -93,7 +123,7 @@ fn strip_think(s: &str) -> String {
 }
 
 impl Engine {
-    pub fn new(conn: Connection, sink: Sink, data_dir: PathBuf, tool_path: String) -> Arc<Self> {
+    pub fn new(conn: Connection, sink: Sink, data_dir: PathBuf, tool_path: String, rt: tokio::runtime::Handle) -> Arc<Self> {
         let settings = db::load_settings(&conn).unwrap_or_default();
         let hold = db::get_kv(&conn, "claude_hold").ok().flatten().and_then(|s| serde_json::from_str::<Value>(&s).ok()).map(|v| ClaudeHold {
             message: v["message"].as_str().unwrap_or("").into(),
@@ -126,21 +156,23 @@ impl Engine {
             claude_override: None,
             fixed_llm: false,
             ws_cache: Mutex::new(HashMap::new()),
+            rt,
+            streams: Mutex::new(HashMap::new()),
         })
     }
 
     #[cfg(test)]
     pub fn new_for_test(conn: Connection, llm: Arc<dyn LlmProvider>, claude: Option<PathBuf>, sink: Sink) -> Arc<Self> {
-        let e = Engine::new(conn, sink, std::env::temp_dir(), "/usr/bin:/bin".into());
+        let e = Engine::new(conn, sink, std::env::temp_dir(), "/usr/bin:/bin".into(), tokio::runtime::Handle::current());
         let mut e = Arc::try_unwrap(e).ok().expect("fresh engine");
-        *e.llm.write().unwrap() = llm;
+        *e.llm.wr() = llm;
         e.claude_override = claude;
         e.fixed_llm = true;
         Arc::new(e)
     }
 
     pub fn with_db<T>(&self, f: impl FnOnce(&Connection) -> Result<T, String>) -> Result<T, String> {
-        let c = self.db.lock().unwrap();
+        let c = self.db.lk();
         f(&c)
     }
 
@@ -159,7 +191,7 @@ impl Engine {
     }
 
     pub fn settings(&self) -> Settings {
-        self.settings.read().unwrap().clone()
+        self.settings.rd().clone()
     }
 
     pub fn save_settings(&self, s: Settings) -> Result<Settings, String> {
@@ -167,12 +199,12 @@ impl Engine {
         self.with_db(|c| db::save_settings(c, &s).map_err(dbe))?;
         let old = self.settings();
         if old.max_inference != s.max_inference {
-            *self.inference.write().unwrap() = Arc::new(Semaphore::new(s.max_inference));
+            *self.inference.wr() = Arc::new(Semaphore::new(s.max_inference));
         }
         if old.ollama_url != s.ollama_url && !self.fixed_llm {
-            *self.llm.write().unwrap() = Arc::new(Ollama::new(&s.ollama_url));
+            *self.llm.wr() = Arc::new(Ollama::new(&s.ollama_url));
         }
-        *self.settings.write().unwrap() = s.clone();
+        *self.settings.wr() = s.clone();
         self.emit("settings", None, Value::Null);
         self.wake.notify_one();
         Ok(s)
@@ -187,13 +219,13 @@ impl Engine {
     }
 
     fn workspace_summary(&self, path: &str) -> String {
-        if let Some((t, s)) = self.ws_cache.lock().unwrap().get(path) {
+        if let Some((t, s)) = self.ws_cache.lk().get(path) {
             if t.elapsed() < Duration::from_secs(60) {
                 return s.clone();
             }
         }
         let s = workspace::inspect(path).summary();
-        self.ws_cache.lock().unwrap().insert(path.to_string(), (std::time::Instant::now(), s.clone()));
+        self.ws_cache.lk().insert(path.to_string(), (std::time::Instant::now(), s.clone()));
         s
     }
 
@@ -261,7 +293,7 @@ impl Engine {
         if self.with_db(|c| Ok(db::active_runs(c).map_err(dbe)?.iter().any(|r| r.project_id == id)))? {
             return Err("stop the current run before removing this project".into());
         }
-        if let Some(t) = self.turn_tokens.lock().unwrap().get(id) {
+        if let Some(t) = self.turn_tokens.lk().get(id) {
             t.cancel();
         }
         self.with_db(|c| db::delete_project(c, id).map_err(dbe))?;
@@ -294,27 +326,85 @@ impl Engine {
     }
 
     fn spawn_turn(self: &Arc<Self>, project_id: String, kind: TurnKind, trigger: String, trigger_in_history: bool, latest_user: Option<String>, hold_task: Option<String>) {
-        *self.turns_pending.lock().unwrap().entry(project_id.clone()).or_default() += 1;
+        *self.turns_pending.lk().entry(project_id.clone()).or_default() += 1;
         self.changed(&project_id);
         let me = self.clone();
-        tokio::spawn(async move {
-            let r = me.clone().run_turn(&project_id, kind, &trigger, trigger_in_history, latest_user.as_deref()).await;
-            if let Err(e) = r {
-                me.activity(Some(&project_id), "error", &format!("Orchestrator: {e}"));
+        self.rt.spawn(async move {
+            // Run the turn as its own task so even a panic inside it is caught
+            // here: the app keeps running and state is cleaned up.
+            let inner = {
+                let me = me.clone();
+                let pid = project_id.clone();
+                me.rt.clone().spawn(async move { me.run_turn(&pid, kind, &trigger, trigger_in_history, latest_user.as_deref()).await })
+            };
+            let outcome = match inner.await {
+                Ok(r) => r,
+                Err(j) if j.is_panic() => Err("an internal error interrupted the reply (details were written to bench.log)".to_string()),
+                Err(_) => Err("the reply task was cancelled".to_string()),
+            };
+            if let Err(e) = outcome {
+                me.turn_failed(&project_id, &e);
             }
             if let Some(t) = hold_task {
-                me.review_hold.lock().unwrap().remove(&t);
+                me.review_hold.lk().remove(&t);
                 me.wake.notify_one();
             }
-            if let Some(n) = me.turns_pending.lock().unwrap().get_mut(&project_id) {
+            if let Some(n) = me.turns_pending.lk().get_mut(&project_id) {
                 *n = n.saturating_sub(1);
             }
             me.changed(&project_id);
         });
     }
 
+    /// A turn ended without producing its reply message. Release every piece
+    /// of per-turn state and tell the user in the chat, keeping their message.
+    fn turn_failed(&self, project_id: &str, err: &str) {
+        {
+            let mut active = self.inference_active.lk();
+            if active.as_deref() == Some(project_id) {
+                *active = None;
+            }
+        }
+        self.turn_tokens.lk().remove(project_id);
+        let stream_id = self.streams.lk().remove(project_id).map(|(id, _)| id);
+        self.activity(Some(project_id), "error", &format!("Lead: {err}"));
+        let m = Message {
+            id: new_id(),
+            project_id: project_id.into(),
+            role: "error".into(),
+            content: format!("The lead couldn't reply: {err}\n\nYour message is saved. Press **Retry** to try again."),
+            actions: None,
+            metrics: None,
+            created_at: now(),
+        };
+        let _ = self.with_db(|c| db::insert_message(c, &m, None).map_err(dbe));
+        self.emit("chat_stream", Some(project_id), json!({ "id": stream_id, "phase": "end" }));
+        self.emit("chat_message", Some(project_id), serde_json::to_value(&m).unwrap_or(Value::Null));
+        self.emit("queue", None, Value::Null);
+    }
+
+    /// Re-run the lead for the latest user message that has no reply yet (after
+    /// an error, a stop, or a crash). Never re-inserts the user's message.
+    pub fn retry_reply(self: &Arc<Self>, project_id: &str) -> Result<(), String> {
+        if self.turns_pending.lk().get(project_id).copied().unwrap_or(0) > 0 {
+            return Err("the lead is already working on a reply".into());
+        }
+        let msgs = self.with_db(|c| {
+            db::get_project(c, project_id).map_err(dbe)?.ok_or("project not found")?;
+            db::list_messages(c, project_id, 50).map_err(dbe)
+        })?;
+        let latest_user = msgs.iter().rev().find(|m| m.role == "user").ok_or("there is no message to retry")?;
+        let answered = msgs.iter().rev().take_while(|m| m.id != latest_user.id).any(|m| m.role == "assistant");
+        if answered {
+            return Err("the latest message already has a reply".into());
+        }
+        let text = latest_user.content.clone();
+        self.spawn_turn(project_id.to_string(), TurnKind::User, text.clone(), true, Some(text), None);
+        Ok(())
+    }
+
     fn turn_lock(&self, project_id: &str) -> Arc<tokio::sync::Mutex<()>> {
-        self.turn_locks.lock().unwrap().entry(project_id.to_string()).or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))).clone()
+        self.turn_locks.lk().entry(project_id.to_string()).or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))).clone()
     }
 
     pub async fn run_turn(self: Arc<Self>, project_id: &str, kind: TurnKind, trigger: &str, trigger_in_history: bool, latest_user: Option<&str>) -> Result<(), String> {
@@ -332,11 +422,11 @@ impl Engine {
         };
 
         // Global local-inference queue (one generation at a time by default).
-        let sem = self.inference.read().unwrap().clone();
+        let sem = self.inference.rd().clone();
         self.inference_waiting.fetch_add(1, Ordering::SeqCst);
         self.emit("queue", None, Value::Null);
         let cancel = CancellationToken::new();
-        self.turn_tokens.lock().unwrap().insert(project_id.to_string(), cancel.clone());
+        self.turn_tokens.lk().insert(project_id.to_string(), cancel.clone());
         let permit = tokio::select! {
             p = sem.acquire_owned() => p.map_err(|e| e.to_string()),
             _ = cancel.cancelled() => Err("cancelled".to_string()),
@@ -345,17 +435,17 @@ impl Engine {
         let _permit = match permit {
             Ok(p) => p,
             Err(_) => {
-                self.turn_tokens.lock().unwrap().remove(project_id);
+                self.turn_tokens.lk().remove(project_id);
                 return Ok(());
             }
         };
-        *self.inference_active.lock().unwrap() = Some(project_id.to_string());
+        *self.inference_active.lk() = Some(project_id.to_string());
         self.emit("queue", None, Value::Null);
 
         let result = self.clone().turn_body(project_id, kind, trigger, trigger_in_history, latest_user, &model, &settings, cancel.clone()).await;
 
-        *self.inference_active.lock().unwrap() = None;
-        self.turn_tokens.lock().unwrap().remove(project_id);
+        *self.inference_active.lk() = None;
+        self.turn_tokens.lk().remove(project_id);
         self.emit("queue", None, Value::Null);
         result
     }
@@ -367,19 +457,20 @@ impl Engine {
         let mut messages = self.with_db(|c| context::build(c, &context::ContextInput { project: &project, workspace_summary: &ws, settings, trigger, trigger_in_history }))?;
         let tools = actions::tool_schemas(kind);
         let msg_id = new_id();
-        let llm = self.llm.read().unwrap().clone();
+        let llm = self.llm.rd().clone();
         let mut content = String::new();
         let mut action_log: Vec<Value> = vec![];
         let mut metrics_total = Metrics { model: Some(model.into()), ..Default::default() };
         let mut errors = 0usize;
         let mut failure: Option<String> = None;
+        let mut no_tools = false;
 
         self.emit("chat_stream", Some(project_id), json!({ "id": msg_id, "delta": "", "phase": "start" }));
         for round in 0..MAX_TOOL_ROUNDS {
             let req = ChatRequest {
                 model: model.into(),
                 messages: messages.clone(),
-                tools: if errors > MAX_ACTION_ERRORS { vec![] } else { tools.clone() },
+                tools: if errors > MAX_ACTION_ERRORS || no_tools { vec![] } else { tools.clone() },
                 num_ctx: settings.num_ctx,
                 num_predict: settings.max_output_tokens,
                 think: settings.think,
@@ -389,10 +480,18 @@ impl Engine {
             let pid = project_id.to_string();
             let mid = msg_id.clone();
             let mut on_delta = move |d: &str| {
+                me.streams.lk().entry(pid.clone()).or_insert_with(|| (mid.clone(), String::new())).1.push_str(d);
                 me.emit("chat_stream", Some(&pid), json!({ "id": mid, "delta": d }));
             };
             let resp = match llm.chat(req, &mut on_delta, cancel.clone()).await {
                 Ok(r) => r,
+                Err(e) if !no_tools && e.contains(crate::ollama::NO_TOOLS) => {
+                    // Chat still works with a model that lacks tool calling; it
+                    // just cannot change the PRD or tasks. Say so, retry plainly.
+                    no_tools = true;
+                    content.push_str(&format!("_Note: {model} does not support tool calling, so I can chat but cannot update the PRD or tasks. Choose a tool-capable model (such as qwen3) in Settings._\n\n"));
+                    continue;
+                }
                 Err(e) => {
                     failure = Some(if e == "cancelled" { "(stopped)".into() } else { e });
                     break;
@@ -479,6 +578,7 @@ impl Engine {
         }
         let metrics = serde_json::to_value(&metrics_total).ok();
         let m = Message { id: msg_id.clone(), project_id: project_id.into(), role: role.into(), content, actions: if action_log.is_empty() { None } else { Some(Value::Array(action_log)) }, metrics, created_at: now() };
+        self.streams.lk().remove(project_id);
         self.with_db(|c| db::insert_message(c, &m, None).map_err(dbe))?;
         self.emit("chat_stream", Some(project_id), json!({ "id": msg_id, "phase": "end" }));
         self.emit("chat_message", Some(project_id), serde_json::to_value(&m).unwrap());
@@ -492,7 +592,7 @@ impl Engine {
     }
 
     pub fn stop_generation(&self, project_id: &str) {
-        if let Some(t) = self.turn_tokens.lock().unwrap().get(project_id) {
+        if let Some(t) = self.turn_tokens.lk().get(project_id) {
             t.cancel();
         }
     }
@@ -619,7 +719,7 @@ impl Engine {
             Ok(())
         })?;
         let runs = self.with_db(|c| db::active_runs(c).map_err(dbe))?;
-        let tokens = self.run_tokens.lock().unwrap();
+        let tokens = self.run_tokens.lk();
         for r in runs.iter().filter(|r| r.project_id == project_id) {
             if let Some(t) = tokens.get(&r.id) {
                 t.cancel();
@@ -651,10 +751,10 @@ impl Engine {
 
     pub fn stop_all(&self) -> Result<(), String> {
         self.pause_all()?;
-        for t in self.run_tokens.lock().unwrap().values() {
+        for t in self.run_tokens.lk().values() {
             t.cancel();
         }
-        for t in self.turn_tokens.lock().unwrap().values() {
+        for t in self.turn_tokens.lk().values() {
             t.cancel();
         }
         self.activity(None, "warn", "Stopping all runs");
@@ -662,7 +762,7 @@ impl Engine {
     }
 
     pub fn resume_claude(&self) -> Result<(), String> {
-        *self.claude_hold.lock().unwrap() = None;
+        *self.claude_hold.lk() = None;
         self.with_db(|c| db::set_kv(c, "claude_hold", None).map_err(dbe))?;
         self.activity(None, "info", "Claude workers resumed");
         self.wake.notify_one();
@@ -673,7 +773,7 @@ impl Engine {
     fn set_claude_hold(&self, message: &str, resets_at: Option<i64>) {
         let h = ClaudeHold { message: message.into(), resets_at, since: now() };
         let _ = self.with_db(|c| db::set_kv(c, "claude_hold", Some(&json!({ "message": h.message, "resets_at": h.resets_at, "since": h.since }).to_string())).map_err(dbe));
-        *self.claude_hold.lock().unwrap() = Some(h);
+        *self.claude_hold.lk() = Some(h);
         self.emit("dashboard_changed", None, Value::Null);
     }
 
@@ -729,15 +829,15 @@ impl Engine {
     /// App shutdown: cancel owned work and record it as interrupted.
     pub async fn shutdown(self: &Arc<Self>) {
         self.shutting_down.store(true, Ordering::SeqCst);
-        let tokens: Vec<CancellationToken> = self.run_tokens.lock().unwrap().values().cloned().collect();
+        let tokens: Vec<CancellationToken> = self.run_tokens.lk().values().cloned().collect();
         for t in &tokens {
             t.cancel();
         }
-        for t in self.turn_tokens.lock().unwrap().values() {
+        for t in self.turn_tokens.lk().values() {
             t.cancel();
         }
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        while !self.run_tokens.lock().unwrap().is_empty() && std::time::Instant::now() < deadline {
+        while !self.run_tokens.lk().is_empty() && std::time::Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         let _ = self.recover();
@@ -747,7 +847,7 @@ impl Engine {
 
     pub fn start_scheduler(self: &Arc<Self>) {
         let me = self.clone();
-        tokio::spawn(async move {
+        self.rt.spawn(async move {
             loop {
                 tokio::select! {
                     _ = me.wake.notified() => {},
@@ -766,7 +866,7 @@ impl Engine {
     /// One scheduling round. Returns the run ids started.
     pub fn tick(self: &Arc<Self>) -> Result<Vec<String>, String> {
         let settings = self.settings();
-        let held: HashSet<String> = self.review_hold.lock().unwrap().clone();
+        let held: HashSet<String> = self.review_hold.lk().clone();
         let (snaps, global) = self.with_db(|c| {
             let active = db::active_runs(c).map_err(dbe)?;
             let mut snaps = vec![];
@@ -791,15 +891,15 @@ impl Engine {
             let g = GlobalSnapshot {
                 active_claude: active.iter().filter(|r| r.role != Role::Orchestrator).count(),
                 active_testers: active.iter().filter(|r| r.role == Role::Tester).count(),
-                claude_hold: self.claude_hold.lock().unwrap().is_some(),
+                claude_hold: self.claude_hold.lk().is_some(),
                 paused_all: self.paused_all.load(Ordering::SeqCst),
             };
             Ok((snaps, g))
         })?;
         let plan = scheduler::plan(&snaps, &global, SchedLimits { max_claude: settings.max_claude_workers, max_testers: settings.max_testers, max_runs_per_project: settings.max_runs_per_project });
 
-        let changed = *self.waiting.lock().unwrap() != plan.waiting;
-        *self.waiting.lock().unwrap() = plan.waiting.clone();
+        let changed = *self.waiting.lk() != plan.waiting;
+        *self.waiting.lk() = plan.waiting.clone();
         for (pid, w) in &plan.waiting {
             if *w == Waiting::IterationLimit {
                 let _ = self.with_db(|c| db::set_project_state(c, pid, ProjectState::Blocked, Some("Reached the run limit for this session. Review progress, then Resume to allow more runs.")).map_err(dbe));
@@ -817,7 +917,7 @@ impl Engine {
                 Ok(Some(run_id)) => {
                     let me = self.clone();
                     let rid = run_id.clone();
-                    tokio::spawn(async move { me.run_worker(rid).await });
+                    self.rt.spawn(async move { me.run_worker(rid).await });
                     started.push(run_id);
                 }
                 Ok(None) => {}
@@ -939,7 +1039,7 @@ impl Engine {
 
     async fn run_worker(self: Arc<Self>, run_id: String) {
         let cancel = CancellationToken::new();
-        self.run_tokens.lock().unwrap().insert(run_id.clone(), cancel.clone());
+        self.run_tokens.lk().insert(run_id.clone(), cancel.clone());
         let r = self.clone().run_worker_inner(&run_id, cancel).await;
         if let Err(e) = r {
             // Last-resort: never leave a run "running" in the DB.
@@ -965,7 +1065,7 @@ impl Engine {
                 self.changed(&pid);
             }
         }
-        self.run_tokens.lock().unwrap().remove(&run_id);
+        self.run_tokens.lk().remove(&run_id);
         self.wake.notify_one();
     }
 
@@ -1053,7 +1153,7 @@ impl Engine {
                     StreamItem::ToolUse { name, input, .. } => { tool_count += 1; ("tool", describe_tool(name, input)) }
                     StreamItem::ToolResult { is_error, content, .. } => ("tool_result", if *is_error { format!("Tool error: {}", truncate(content.lines().next().unwrap_or(""), 200)) } else { truncate(content.lines().next().unwrap_or(""), 200) }),
                     StreamItem::RateLimit { status, limit_type, utilization, resets_at } => {
-                        *me.rate.lock().unwrap() = Some(RateInfo { status: status.clone(), limit_type: limit_type.clone(), utilization: *utilization, resets_at: *resets_at, observed_at: now() });
+                        *me.rate.lk() = Some(RateInfo { status: status.clone(), limit_type: limit_type.clone(), utilization: *utilization, resets_at: *resets_at, observed_at: now() });
                         me.emit("queue", None, Value::Null);
                         ("rate_limit", format!("Claude usage status: {status}{}", utilization.map(|u| format!(" ({:.0}% of {} window)", u * 100.0, limit_type.clone().unwrap_or_default())).unwrap_or_default()))
                     }
@@ -1253,7 +1353,7 @@ impl Engine {
         if review && settings.orchestrator_review && !shutting && run.status != RunStatus::UsageLimited {
             let hold = if task_now.status == TaskStatus::NeedsFixes { Some(task_now.id.clone()) } else { None };
             if let Some(h) = &hold {
-                self.review_hold.lock().unwrap().insert(h.clone());
+                self.review_hold.lk().insert(h.clone());
             }
             let trigger = format!("Worker result: {}\n\nDecide the next step. For failures, call dispatch_builder for {} with precise fix instructions based on the evidence (the task already returned to the builder queue; your instructions are added). If it is unclear or keeps failing, use request_clarification or mark_blocked. Then tell the user briefly what happened. Do not add new features.", event_text.clone().unwrap_or_default(), task.key);
             self.spawn_turn(pid.clone(), TurnKind::Review, trigger, false, None, hold);
@@ -1283,24 +1383,24 @@ impl Engine {
     pub fn queue_status(&self) -> Value {
         let active = self.with_db(|c| db::active_runs(c).map_err(dbe)).unwrap_or_default();
         let s = self.settings();
-        let waiting: Vec<Value> = self.waiting.lock().unwrap().iter().map(|(p, w)| json!({ "project_id": p, "waiting": w })).collect();
+        let waiting: Vec<Value> = self.waiting.lk().iter().map(|(p, w)| json!({ "project_id": p, "waiting": w })).collect();
         json!({
-            "inference_active": *self.inference_active.lock().unwrap(),
+            "inference_active": *self.inference_active.lk(),
             "inference_waiting": self.inference_waiting.load(Ordering::SeqCst),
             "claude_active": active.iter().filter(|r| r.role != Role::Orchestrator).count(),
             "tester_active": active.iter().filter(|r| r.role == Role::Tester).count(),
             "limits": { "max_inference": s.max_inference, "max_claude_workers": s.max_claude_workers, "max_testers": s.max_testers, "playwright_workers": s.playwright_workers },
             "paused_all": self.paused_all.load(Ordering::SeqCst),
-            "claude_hold": *self.claude_hold.lock().unwrap(),
-            "rate": *self.rate.lock().unwrap(),
+            "claude_hold": *self.claude_hold.lk(),
+            "rate": *self.rate.lk(),
             "waiting": waiting,
         })
     }
 
     pub fn dashboard(&self) -> Result<Value, String> {
-        let waiting = self.waiting.lock().unwrap().clone();
-        let inference_active = self.inference_active.lock().unwrap().clone();
-        let turns = self.turns_pending.lock().unwrap().clone();
+        let waiting = self.waiting.lk().clone();
+        let inference_active = self.inference_active.lk().clone();
+        let turns = self.turns_pending.lk().clone();
         let slots = self.with_db(|c| {
             let projects = db::list_projects(c).map_err(dbe)?;
             let active = db::active_runs(c).map_err(dbe)?;
@@ -1341,9 +1441,10 @@ impl Engine {
     }
 
     pub fn project_detail(&self, id: &str) -> Result<Value, String> {
-        let busy = self.inference_active.lock().unwrap().as_deref() == Some(id);
-        let pending = self.turns_pending.lock().unwrap().get(id).copied().unwrap_or(0);
-        let waiting = self.waiting.lock().unwrap().iter().find(|(p, _)| p == id).map(|(_, w)| w.clone());
+        let busy = self.inference_active.lk().as_deref() == Some(id);
+        let pending = self.turns_pending.lk().get(id).copied().unwrap_or(0);
+        let waiting = self.waiting.lk().iter().find(|(p, _)| p == id).map(|(_, w)| w.clone());
+        let streaming = self.streams.lk().get(id).map(|(mid, text)| json!({ "id": mid, "text": text }));
         let ws = {
             let path = self.with_db(|c| Ok(db::get_project(c, id).map_err(dbe)?.map(|p| p.path)))?.ok_or("project not found")?;
             workspace::inspect(&path)
@@ -1365,6 +1466,7 @@ impl Engine {
                 "orchestrator_busy": busy,
                 "orchestrator_pending": pending,
                 "waiting": waiting,
+                "streaming": streaming,
             }))
         })
     }
