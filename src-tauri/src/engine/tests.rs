@@ -1,0 +1,497 @@
+//! Engine integration tests with a scripted fake model and a fake `claude`
+//! executable. These exercise real subprocesses, the real database, and the
+//! real scheduler; only the model and the CLI are simulated.
+
+use super::*;
+use crate::ollama::FakeLlm;
+use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+
+struct Fixture {
+    engine: Arc<Engine>,
+    llm: Arc<FakeLlm>,
+    fake_dir: tempfile::TempDir,
+    work: tempfile::TempDir,
+    events: Arc<Mutex<Vec<Value>>>,
+}
+
+/// Fake CLI: role is detected from the JSON schema argument; each call N
+/// replays `<role>.<N>.jsonl` after optionally sourcing `<role>.<N>.sh`.
+fn write_fake_claude(dir: &Path) -> PathBuf {
+    let p = dir.join("claude");
+    let mut f = std::fs::File::create(&p).unwrap();
+    write!(
+        f,
+        r#"#!/bin/sh
+DIR='{d}'
+case "$*" in *verdict*) ROLE=tester;; *) ROLE=builder;; esac
+N=$(cat "$DIR/$ROLE.count" 2>/dev/null || echo 0)
+N=$((N+1)); echo $N > "$DIR/$ROLE.count"
+cat > "$DIR/$ROLE.$N.stdin"
+printf '%s\n' "$@" > "$DIR/$ROLE.$N.args"
+pwd > "$DIR/$ROLE.$N.cwd"
+if [ -f "$DIR/$ROLE.$N.sh" ]; then . "$DIR/$ROLE.$N.sh"; fi
+if [ -f "$DIR/$ROLE.$N.jsonl" ]; then cat "$DIR/$ROLE.$N.jsonl"; fi
+"#,
+        d = dir.display()
+    )
+    .unwrap();
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    p
+}
+
+fn script(fx: &Fixture, role: &str, n: usize, jsonl: &[Value], sh: Option<&str>) {
+    let body: String = jsonl.iter().map(|v| format!("{v}\n")).collect();
+    std::fs::write(fx.fake_dir.path().join(format!("{role}.{n}.jsonl")), body).unwrap();
+    if let Some(s) = sh {
+        std::fs::write(fx.fake_dir.path().join(format!("{role}.{n}.sh")), s).unwrap();
+    }
+}
+
+fn read(fx: &Fixture, name: &str) -> String {
+    std::fs::read_to_string(fx.fake_dir.path().join(name)).unwrap_or_default()
+}
+
+fn init(session: &str) -> Value {
+    json!({"type":"system","subtype":"init","session_id":session,"apiKeySource":"none","model":"fake"})
+}
+
+fn builder_ok(summary: &str) -> Vec<Value> {
+    vec![
+        init("b-sess"),
+        json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"e1","name":"Edit","input":{"file_path":"src/app.js"}}]}}),
+        json!({"type":"result","subtype":"success","is_error":false,"result":"done","session_id":"b-sess","num_turns":3,
+               "structured_output":{"status":"done","summary":summary,"files_changed":["src/app.js"],"checks_run":[]}}),
+    ]
+}
+
+fn tester(verdict: &str, cmd_ok: bool) -> Vec<Value> {
+    let failures = if verdict == "fail" { json!([{"criterion":"Adds a todo","evidence":"button does nothing","reproduction":"click Add"}]) } else { json!([]) };
+    vec![
+        init("t-sess"),
+        json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"b1","name":"Bash","input":{"command":"npm test"}}]}}),
+        json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"b1","is_error":!cmd_ok,"content": if cmd_ok {"4 passed"} else {"1 failed"}}]}}),
+        json!({"type":"result","subtype":"success","is_error":false,"result":"report","session_id":"t-sess","num_turns":4,
+               "structured_output":{"verdict":verdict,"summary":format!("verdict {verdict}"),
+                 "checks":[{"command":"npm test","exit_code": if cmd_ok {0} else {1},"passed":cmd_ok,"kind":"unit","output_excerpt":"..."}],
+                 "failures":failures}}),
+    ]
+}
+
+fn fixture(responses: Vec<Result<crate::ollama::ChatResponse, String>>) -> Fixture {
+    let fake_dir = tempfile::tempdir().unwrap();
+    let exe = write_fake_claude(fake_dir.path());
+    let llm = Arc::new(FakeLlm::new(responses));
+    let events = Arc::new(Mutex::new(vec![]));
+    let ev2 = events.clone();
+    let sink: Sink = Arc::new(move |v| ev2.lock().unwrap().push(v));
+    let engine = Engine::new_for_test(db::open_memory().unwrap(), llm.clone(), Some(exe), sink);
+    let mut s = engine.settings();
+    s.model = Some("fake-model".into());
+    s.orchestrator_review = false;
+    engine.save_settings(s).unwrap();
+    let work = tempfile::tempdir().unwrap();
+    Fixture { engine, llm, fake_dir, work, events }
+}
+
+fn project(fx: &Fixture, slot: i64, name: &str) -> Project {
+    let dir = fx.work.path().join(format!("{name} folder"));
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(dir.join("src/app.js"), "// app").unwrap();
+    fx.engine.configure_project(slot, name, dir.to_str().unwrap()).unwrap().0
+}
+
+/// Give a project a PRD and tasks directly through the action layer.
+fn plan(fx: &Fixture, pid: &str, tasks: Value) {
+    fx.engine.with_db(|c| {
+        let ctx = ApplyCtx { conn: c, project_id: pid, turn: TurnKind::User, latest_user_message: None };
+        let prd = actions::parse(&crate::ollama::ToolCall { name: "update_prd".into(), arguments: json!({"product_goal":"Todo app","functional_requirements":["add"],"acceptance_criteria":["works"],"definition_of_done":["tests pass"]}) })?;
+        actions::apply(&ctx, &prd)?;
+        let t = actions::parse(&crate::ollama::ToolCall { name: "upsert_tasks".into(), arguments: json!({"tasks": tasks}) })?;
+        actions::apply(&ctx, &t)?;
+        Ok(())
+    }).unwrap();
+}
+
+async fn wait_idle(fx: &Fixture) {
+    for _ in 0..300 {
+        let active = fx.engine.with_db(|c| db::active_runs(c).map_err(dbe)).unwrap();
+        if active.is_empty() && fx.engine.run_tokens.lock().unwrap().is_empty() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("runs did not finish");
+}
+
+async fn wait_turns(fx: &Fixture, pid: &str) {
+    for _ in 0..300 {
+        if fx.engine.turns_pending.lock().unwrap().get(pid).copied().unwrap_or(0) == 0 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    panic!("orchestrator turn did not finish");
+}
+
+fn task(fx: &Fixture, pid: &str, key: &str) -> Task {
+    fx.engine.with_db(|c| Ok(db::list_tasks(c, pid).map_err(dbe)?.into_iter().find(|t| t.key == key).unwrap())).unwrap()
+}
+
+fn proj(fx: &Fixture, pid: &str) -> Project {
+    fx.engine.with_db(|c| Ok(db::get_project(c, pid).map_err(dbe)?.unwrap())).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn vertical_slice_chat_to_prd_to_build_to_test_to_finish() {
+    let fx = fixture(vec![
+        FakeLlm::tool("update_prd", json!({"product_goal":"A tiny todo app","intended_users":["me"],"functional_requirements":["add todos"],"acceptance_criteria":["adding shows the item"],"definition_of_done":["tests pass"]})),
+        FakeLlm::tool("upsert_tasks", json!({"tasks":[{"key":"T1","title":"Add todo form","acceptance_criteria":["typing and pressing Add shows the item"]}]})),
+        FakeLlm::text("I drafted the PRD and one task. Say the word and I'll start."),
+    ]);
+    let p = project(&fx, 0, "Todo");
+    fx.engine.send_message(&p.id, "I want a tiny todo app for myself", "client-1").unwrap();
+    wait_turns(&fx, &p.id).await;
+    let detail = fx.engine.project_detail(&p.id).unwrap();
+    assert_eq!(detail["prd"]["version"], 1);
+    assert_eq!(detail["tasks"][0]["status"], "draft", "no work before explicit start");
+    let msgs = detail["messages"].as_array().unwrap();
+    let last = msgs.last().unwrap();
+    assert_eq!(last["role"], "assistant");
+    assert_eq!(last["actions"].as_array().unwrap().len(), 2);
+    assert!(last["metrics"].is_object());
+
+    script(&fx, "builder", 1, &builder_ok("Added the form"), Some("echo '// changed' >> src/app.js"));
+    script(&fx, "tester", 1, &tester("pass", true), None);
+    fx.engine.start_building(&p.id).unwrap();
+    assert_eq!(fx.engine.tick().unwrap().len(), 1);
+    wait_idle(&fx).await;
+    let t = task(&fx, &p.id, "T1");
+    assert_eq!(t.status, TaskStatus::AwaitingTesting);
+    let args = read(&fx, "builder.1.args");
+    assert!(args.contains("--session-id"), "{args}");
+    assert!(args.contains("acceptEdits") && !args.contains("dangerously"));
+    assert!(read(&fx, "builder.1.cwd").trim().ends_with("Todo folder"), "runs in project folder with spaces");
+    assert!(read(&fx, "builder.1.stdin").contains("typing and pressing Add shows the item"), "assignment has criteria");
+    let pr = proj(&fx, &p.id);
+    assert!(pr.builder_session_id.is_some());
+
+    assert_eq!(fx.engine.tick().unwrap().len(), 1);
+    wait_idle(&fx).await;
+    let t = task(&fx, &p.id, "T1");
+    assert_eq!(t.status, TaskStatus::Passed);
+    let pr2 = proj(&fx, &p.id);
+    assert_ne!(pr2.builder_session_id, pr2.tester_session_id, "builder and tester sessions differ");
+    let ev = fx.engine.with_db(|c| db::list_evidence(c, &p.id, 10).map_err(dbe)).unwrap();
+    assert_eq!(ev.len(), 1);
+    assert!(ev[0].observed && ev[0].passed && ev[0].command == "npm test");
+    assert!(ev[0].fingerprint.is_some());
+    // Builder's file change was detected.
+    let runs = fx.engine.with_db(|c| db::list_runs(c, &p.id, 10).map_err(dbe)).unwrap();
+    assert!(runs.iter().any(|r| r.role == Role::Builder && r.changed_files.contains(&"src/app.js".to_string())));
+
+    fx.engine.tick().unwrap();
+    assert_eq!(proj(&fx, &p.id).state, ProjectState::Finished);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn failure_drives_bounded_fix_and_retest_cycle() {
+    let fx = fixture(vec![]);
+    let p = project(&fx, 0, "Fix");
+    plan(&fx, &p.id, json!([{"key":"T1","title":"Add","acceptance_criteria":["Adds a todo"]}]));
+    script(&fx, "builder", 1, &builder_ok("first try"), None);
+    script(&fx, "tester", 1, &tester("fail", false), None);
+    script(&fx, "builder", 2, &builder_ok("fixed"), None);
+    script(&fx, "tester", 2, &tester("pass", true), None);
+    fx.engine.start_building(&p.id).unwrap();
+    for _ in 0..4 {
+        fx.engine.tick().unwrap();
+        wait_idle(&fx).await;
+    }
+    assert_eq!(task(&fx, &p.id, "T1").status, TaskStatus::Passed);
+    let stdin2 = read(&fx, "builder.2.stdin");
+    assert!(stdin2.contains("TESTER FEEDBACK") && stdin2.contains("button does nothing"), "fix assignment carries evidence");
+    let args2 = read(&fx, "builder.2.args");
+    let sess = proj(&fx, &p.id).builder_session_id.unwrap();
+    assert!(args2.contains("--resume") && args2.contains(&sess), "builder resumes its own session explicitly");
+    assert!(!args2.contains("--continue"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn identical_failures_block_instead_of_looping() {
+    let fx = fixture(vec![]);
+    let mut s = fx.engine.settings();
+    s.max_identical_failures = 1;
+    s.max_task_attempts = 5;
+    fx.engine.save_settings(s).unwrap();
+    let p = project(&fx, 0, "Loop");
+    plan(&fx, &p.id, json!([{"key":"T1","title":"Add","acceptance_criteria":["Adds a todo"]}]));
+    for n in 1..=3 {
+        script(&fx, "builder", n, &builder_ok("try"), None);
+        script(&fx, "tester", n, &tester("fail", false), None);
+    }
+    fx.engine.start_building(&p.id).unwrap();
+    for _ in 0..8 {
+        fx.engine.tick().unwrap();
+        wait_idle(&fx).await;
+    }
+    let t = task(&fx, &p.id, "T1");
+    assert_eq!(t.status, TaskStatus::Blocked);
+    assert!(read(&fx, "tester.3.args").is_empty(), "stopped after the repeated identical failure");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn usage_limit_holds_claude_until_explicit_resume() {
+    let fx = fixture(vec![]);
+    let p = project(&fx, 0, "Usage");
+    plan(&fx, &p.id, json!([{"key":"T1","title":"Add","acceptance_criteria":["x"]}]));
+    script(&fx, "builder", 1, &[
+        init("b"),
+        json!({"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":1797665400,"rateLimitType":"five_hour"}}),
+        json!({"type":"result","subtype":"error_during_execution","is_error":true,"result":"Claude AI usage limit reached"}),
+    ], None);
+    script(&fx, "builder", 2, &builder_ok("ok"), None);
+    fx.engine.start_building(&p.id).unwrap();
+    fx.engine.tick().unwrap();
+    wait_idle(&fx).await;
+    let t = task(&fx, &p.id, "T1");
+    assert_eq!(t.status, TaskStatus::Queued, "progress preserved, back in queue");
+    assert_eq!(t.attempts, 0, "usage limit is not a failed attempt");
+    let runs = fx.engine.with_db(|c| db::list_runs(c, &p.id, 5).map_err(dbe)).unwrap();
+    assert_eq!(runs[0].status, RunStatus::UsageLimited);
+    assert!(fx.engine.queue_status()["claude_hold"].is_object());
+    assert!(fx.engine.tick().unwrap().is_empty(), "no immediate retry");
+    fx.engine.resume_claude().unwrap();
+    assert_eq!(fx.engine.tick().unwrap().len(), 1);
+    wait_idle(&fx).await;
+    assert_eq!(task(&fx, &p.id, "T1").status, TaskStatus::AwaitingTesting);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn global_worker_limit_across_three_projects() {
+    let fx = fixture(vec![]);
+    let mut ids = vec![];
+    for (i, n) in ["A", "B", "C"].iter().enumerate() {
+        let p = project(&fx, i as i64, n);
+        plan(&fx, &p.id, json!([{"key":"T1","title":"x","acceptance_criteria":["y"]}]));
+        fx.engine.start_building(&p.id).unwrap();
+        ids.push(p.id);
+    }
+    for n in 1..=3 {
+        script(&fx, "builder", n, &builder_ok("ok"), Some("sleep 1"));
+    }
+    let started = fx.engine.tick().unwrap();
+    assert_eq!(started.len(), 2, "max two Claude workers");
+    assert!(fx.engine.tick().unwrap().is_empty(), "duplicate tick dispatches nothing new");
+    let active = fx.engine.with_db(|c| db::active_runs(c).map_err(dbe)).unwrap();
+    assert_eq!(active.len(), 2);
+    wait_idle(&fx).await;
+    // The third project gets the next slot (fairness) before testers of the first two.
+    let next = fx.engine.tick().unwrap();
+    assert!(!next.is_empty());
+    let run = fx.engine.with_db(|c| db::get_run(c, &next[0]).map_err(dbe)).unwrap().unwrap();
+    let never_dispatched: Vec<&String> = ids.iter().filter(|id| !started.iter().any(|r| fx.engine.with_db(|c| Ok(db::get_run(c, r).unwrap().unwrap().project_id == **id)).unwrap())).collect();
+    assert_eq!(&run.project_id, never_dispatched[0]);
+    wait_idle(&fx).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stop_run_cancels_tree_and_pauses_project() {
+    let fx = fixture(vec![]);
+    let p = project(&fx, 0, "Stop");
+    plan(&fx, &p.id, json!([{"key":"T1","title":"x","acceptance_criteria":["y"]}]));
+    let marker = fx.work.path().join("writes.log");
+    script(&fx, "builder", 1, &[init("b")], Some(&format!("echo '{}'\n(while true; do date >> '{}'; sleep 0.1; done) &\nsleep 60", init("b"), marker.display())));
+    fx.engine.start_building(&p.id).unwrap();
+    fx.engine.tick().unwrap();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    fx.engine.stop_run(&p.id).unwrap();
+    wait_idle(&fx).await;
+    let l1 = std::fs::metadata(&marker).map(|m| m.len()).unwrap_or(0);
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(l1, std::fs::metadata(&marker).map(|m| m.len()).unwrap_or(0), "no invisible writes after stop");
+    let t = task(&fx, &p.id, "T1");
+    assert_eq!(t.status, TaskStatus::Queued);
+    assert_eq!(proj(&fx, &p.id).state, ProjectState::Paused);
+    let runs = fx.engine.with_db(|c| db::list_runs(c, &p.id, 5).map_err(dbe)).unwrap();
+    assert_eq!(runs[0].status, RunStatus::Cancelled);
+    assert!(fx.engine.tick().unwrap().is_empty(), "paused project gets no new work");
+    fx.engine.resume_project(&p.id).unwrap();
+    script(&fx, "builder", 2, &builder_ok("ok"), None);
+    assert_eq!(fx.engine.tick().unwrap().len(), 1);
+    wait_idle(&fx).await;
+    assert!(read(&fx, "builder.2.stdin").contains("interrupted"), "resumed builder told to inspect state first");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restart_recovery_marks_interrupted_not_complete() {
+    let fx = fixture(vec![]);
+    let p = project(&fx, 0, "Crash");
+    plan(&fx, &p.id, json!([{"key":"T1","title":"x","acceptance_criteria":["y"]}]));
+    fx.engine.start_building(&p.id).unwrap();
+    // Simulate a crash mid-run: run left "running", task "building".
+    fx.engine.with_db(|c| {
+        let mut t = db::list_tasks(c, &p.id).map_err(dbe)?.remove(0);
+        t.status = TaskStatus::Building;
+        db::update_task(c, &t).map_err(dbe)?;
+        db::insert_run(c, &Run { id: new_id(), project_id: p.id.clone(), task_id: Some(t.id.clone()), role: Role::Builder, phase: None, status: RunStatus::Running, session_id: Some("s".into()), pid: Some(999_999), started_at: now(), ended_at: None, exit_code: None, error: None, summary: None, handoff: None, prd_version: 1, changed_files: vec![], fingerprint_before: None, fingerprint_after: None, activity: None }).map_err(dbe)
+    }).unwrap();
+    assert_eq!(fx.engine.recover().unwrap(), 1);
+    let t = task(&fx, &p.id, "T1");
+    assert_eq!(t.status, TaskStatus::Queued);
+    assert!(t.interrupted);
+    assert_eq!(proj(&fx, &p.id).state, ProjectState::Interrupted);
+    let runs = fx.engine.with_db(|c| db::list_runs(c, &p.id, 5).map_err(dbe)).unwrap();
+    assert_eq!(runs[0].status, RunStatus::Interrupted);
+    assert!(fx.engine.tick().unwrap().is_empty(), "nothing re-executes automatically");
+    let msgs = fx.engine.with_db(|c| db::list_messages(c, &p.id, 10).map_err(dbe)).unwrap();
+    assert!(msgs.iter().any(|m| m.role == "event" && m.content.contains("interrupted")));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn product_change_after_validation_marks_it_stale_and_retests() {
+    let fx = fixture(vec![]);
+    let p = project(&fx, 0, "Stale");
+    plan(&fx, &p.id, json!([{"key":"T1","title":"a","acceptance_criteria":["a"]},{"key":"T2","title":"b","acceptance_criteria":["b"],"depends_on":["T1"]}]));
+    script(&fx, "builder", 1, &builder_ok("T1"), Some("echo 1 >> src/app.js"));
+    script(&fx, "tester", 1, &tester("pass", true), None);
+    script(&fx, "builder", 2, &builder_ok("T2"), Some("echo 2 >> src/other.js"));
+    script(&fx, "tester", 2, &tester("pass", true), None);
+    script(&fx, "tester", 3, &tester("pass", true), None);
+    fx.engine.start_building(&p.id).unwrap();
+    for _ in 0..3 {
+        fx.engine.tick().unwrap();
+        wait_idle(&fx).await;
+    }
+    let t1 = task(&fx, &p.id, "T1");
+    assert_eq!(t1.status, TaskStatus::Passed);
+    assert!(t1.validation_stale, "T2's code change made T1's validation stale");
+    let ev = fx.engine.with_db(|c| db::list_evidence(c, &p.id, 10).map_err(dbe)).unwrap();
+    assert!(ev.iter().any(|e| e.stale));
+    fx.engine.tick().unwrap();
+    wait_idle(&fx).await;
+    assert_ne!(proj(&fx, &p.id).state, ProjectState::Finished, "not finished while validation is stale");
+    for _ in 0..3 {
+        fx.engine.tick().unwrap();
+        wait_idle(&fx).await;
+    }
+    assert!(!task(&fx, &p.id, "T1").validation_stale);
+    assert_eq!(proj(&fx, &p.id).state, ProjectState::Finished);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn failures_route_through_orchestrator_review() {
+    let fx = fixture(vec![
+        FakeLlm::tool("dispatch_builder", json!({"key":"T1","instructions":"Wire the Add button onClick to addTodo()"})),
+        FakeLlm::text("The tester found the Add button broken; I sent the builder precise fix instructions."),
+    ]);
+    let mut s = fx.engine.settings();
+    s.orchestrator_review = true;
+    fx.engine.save_settings(s).unwrap();
+    let p = project(&fx, 0, "Review");
+    plan(&fx, &p.id, json!([{"key":"T1","title":"Add","acceptance_criteria":["Adds a todo"]}]));
+    script(&fx, "builder", 1, &builder_ok("first"), None);
+    script(&fx, "tester", 1, &tester("fail", false), None);
+    script(&fx, "builder", 2, &builder_ok("fixed"), None);
+    fx.engine.start_building(&p.id).unwrap();
+    fx.engine.tick().unwrap();
+    wait_idle(&fx).await;
+    fx.engine.tick().unwrap();
+    wait_idle(&fx).await;
+    wait_turns(&fx, &p.id).await;
+    fx.engine.tick().unwrap();
+    wait_idle(&fx).await;
+    let stdin = read(&fx, "builder.2.stdin");
+    assert!(stdin.contains("Wire the Add button onClick"), "orchestrator guidance reached the builder");
+    let reqs = fx.llm.requests.lock().unwrap();
+    assert!(reqs[0].tools.iter().all(|t| t["function"]["name"] != "start_building"), "review turn cannot start work");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn malformed_actions_are_never_executed() {
+    let bad = || FakeLlm::tool("update_prd", json!({"goal_typo": "x"}));
+    let fx = fixture(vec![bad(), bad(), bad(), FakeLlm::text("Sorry, here is my plan in words.")]);
+    let p = project(&fx, 0, "Bad");
+    fx.engine.send_message(&p.id, "make an app", "c1").unwrap();
+    wait_turns(&fx, &p.id).await;
+    let d = fx.engine.project_detail(&p.id).unwrap();
+    assert!(d["prd"].is_null(), "nothing applied");
+    let last = d["messages"].as_array().unwrap().last().unwrap().clone();
+    assert!(last["actions"].as_array().unwrap().iter().all(|a| a["ok"] == false));
+    let reqs = fx.llm.requests.lock().unwrap();
+    assert!(reqs.last().unwrap().tools.is_empty(), "tools withdrawn after repeated invalid actions");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn chat_text_with_json_is_just_chat() {
+    let fx = fixture(vec![FakeLlm::text(r#"Example: {"name":"start_building","arguments":{"confirmation_quote":"go"}}"#)]);
+    let p = project(&fx, 0, "Json");
+    plan(&fx, &p.id, json!([{"key":"T1","title":"x","acceptance_criteria":["y"]}]));
+    fx.engine.send_message(&p.id, "show me what a tool call looks like", "c1").unwrap();
+    wait_turns(&fx, &p.id).await;
+    assert_eq!(proj(&fx, &p.id).state, ProjectState::Idle);
+    assert_eq!(task(&fx, &p.id, "T1").status, TaskStatus::Draft);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn orchestrator_requests_are_isolated_per_project() {
+    let fx = fixture(vec![FakeLlm::text("a"), FakeLlm::text("b")]);
+    let a = project(&fx, 0, "Alpha");
+    let b = project(&fx, 1, "Bravo");
+    fx.engine.send_message(&a.id, "ALPHA-ONLY recipe idea", "1").unwrap();
+    wait_turns(&fx, &a.id).await;
+    fx.engine.send_message(&b.id, "BRAVO-ONLY train idea", "2").unwrap();
+    wait_turns(&fx, &b.id).await;
+    let reqs = fx.llm.requests.lock().unwrap();
+    let text_b: String = reqs[1].messages.iter().map(|m| m.content.clone()).collect();
+    assert!(text_b.contains("BRAVO-ONLY") && !text_b.contains("ALPHA-ONLY"));
+    assert_eq!(reqs[0].model, reqs[1].model, "one shared model");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn duplicate_message_and_start_are_idempotent() {
+    let fx = fixture(vec![FakeLlm::text("hi")]);
+    let p = project(&fx, 0, "Dup");
+    fx.engine.send_message(&p.id, "hello", "same-id").unwrap();
+    assert!(fx.engine.send_message(&p.id, "hello", "same-id").is_err());
+    wait_turns(&fx, &p.id).await;
+    assert_eq!(fx.llm.requests.lock().unwrap().len(), 1, "one orchestrator turn for a double submit");
+    plan(&fx, &p.id, json!([{"key":"T1","title":"x","acceptance_criteria":["y"]}]));
+    script(&fx, "builder", 1, &builder_ok("ok"), Some("sleep 1"));
+    fx.engine.start_building(&p.id).unwrap();
+    fx.engine.start_building(&p.id).unwrap();
+    let a = fx.engine.tick().unwrap();
+    let b = fx.engine.tick().unwrap();
+    assert_eq!(a.len() + b.len(), 1);
+    wait_idle(&fx).await;
+    assert!(read(&fx, "builder.2.args").is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rejects_duplicate_and_unsafe_folders() {
+    let fx = fixture(vec![]);
+    let p = project(&fx, 0, "One");
+    assert!(fx.engine.configure_project(1, "Two", &p.path).unwrap_err().contains("already used"));
+    let home = std::env::var("HOME").unwrap();
+    assert!(fx.engine.configure_project(1, "Home", &home).is_err());
+    assert!(fx.engine.configure_project(5, "Nope", &p.path).is_err());
+    let sub = Path::new(&p.path).join("src");
+    let (_, warn) = fx.engine.configure_project(1, "Sub", sub.to_str().unwrap()).unwrap();
+    assert!(warn.unwrap().contains("overlaps"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn missing_claude_blocks_with_guidance() {
+    let fx = fixture(vec![]);
+    let mut s = fx.engine.settings();
+    s.claude_path = Some("/nonexistent/claude".into());
+    fx.engine.save_settings(s).unwrap();
+    // Use a real engine lookup instead of the test override.
+    let e = Engine::new_for_test(db::open_memory().unwrap(), fx.llm.clone(), None, Arc::new(|_| {}));
+    let mut s = e.settings();
+    s.claude_path = Some("/nonexistent/claude".into());
+    e.save_settings(s).unwrap();
+    assert!(e.claude_exe().unwrap_err().contains("not an executable"));
+    let _ = fx.events.lock().unwrap().len();
+}

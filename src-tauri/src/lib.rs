@@ -1,0 +1,267 @@
+pub mod actions;
+pub mod claude;
+pub mod config;
+pub mod context;
+pub mod db;
+pub mod engine;
+pub mod model;
+pub mod ollama;
+pub mod procs;
+pub mod scheduler;
+pub mod task_state;
+pub mod worker;
+pub mod workspace;
+
+use engine::Engine;
+use serde_json::{json, Value};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use tauri::{Emitter, Manager};
+
+struct AppState {
+    engine: Arc<Engine>,
+    _lock: std::fs::File,
+}
+
+type Res<T> = Result<T, String>;
+
+fn eng(s: &tauri::State<AppState>) -> Arc<Engine> {
+    s.engine.clone()
+}
+
+#[tauri::command]
+fn get_dashboard(state: tauri::State<AppState>) -> Res<Value> {
+    eng(&state).dashboard()
+}
+
+#[tauri::command]
+fn get_project(state: tauri::State<AppState>, project_id: String) -> Res<Value> {
+    eng(&state).project_detail(&project_id)
+}
+
+#[tauri::command]
+fn configure_project(state: tauri::State<AppState>, slot: i64, name: String, path: String) -> Res<Value> {
+    let (p, warning) = eng(&state).configure_project(slot, &name, &path)?;
+    Ok(json!({ "project": p, "warning": warning }))
+}
+
+#[tauri::command]
+fn inspect_folder(path: String) -> Res<workspace::WorkspaceInfo> {
+    Ok(workspace::inspect(&path))
+}
+
+#[tauri::command]
+fn update_project(state: tauri::State<AppState>, project_id: String, name: Option<String>, instructions: Option<String>, allowed_commands: Option<Vec<String>>) -> Res<model::Project> {
+    eng(&state).update_project_settings(&project_id, name, instructions, allowed_commands)
+}
+
+#[tauri::command]
+fn remove_project(state: tauri::State<AppState>, project_id: String) -> Res<()> {
+    eng(&state).remove_project(&project_id)
+}
+
+#[tauri::command]
+fn send_message(state: tauri::State<AppState>, project_id: String, text: String, client_id: String) -> Res<model::Message> {
+    eng(&state).send_message(&project_id, &text, &client_id)
+}
+
+#[tauri::command]
+fn stop_generation(state: tauri::State<AppState>, project_id: String) -> Res<()> {
+    eng(&state).stop_generation(&project_id);
+    Ok(())
+}
+
+#[tauri::command]
+fn save_prd(state: tauri::State<AppState>, project_id: String, content: String, note: String) -> Res<i64> {
+    eng(&state).save_prd(&project_id, &content, &note)
+}
+
+#[tauri::command]
+fn get_prd_version(state: tauri::State<AppState>, project_id: String, version: i64) -> Res<Option<model::PrdVersion>> {
+    eng(&state).prd_version(&project_id, version)
+}
+
+#[tauri::command]
+fn save_task(state: tauri::State<AppState>, project_id: String, task: actions::TaskSpec) -> Res<String> {
+    eng(&state).save_task(&project_id, task)
+}
+
+#[tauri::command]
+fn cancel_task(state: tauri::State<AppState>, project_id: String, task_id: String) -> Res<()> {
+    eng(&state).cancel_task(&project_id, &task_id)
+}
+
+#[tauri::command]
+fn retry_task(state: tauri::State<AppState>, project_id: String, task_id: String) -> Res<()> {
+    eng(&state).retry_task(&project_id, &task_id)
+}
+
+#[tauri::command]
+fn start_building(state: tauri::State<AppState>, project_id: String) -> Res<()> {
+    eng(&state).start_building(&project_id)
+}
+
+#[tauri::command]
+fn pause_project(state: tauri::State<AppState>, project_id: String) -> Res<()> {
+    eng(&state).pause_project(&project_id)
+}
+
+#[tauri::command]
+fn resume_project(state: tauri::State<AppState>, project_id: String) -> Res<()> {
+    eng(&state).resume_project(&project_id)
+}
+
+#[tauri::command]
+fn stop_run(state: tauri::State<AppState>, project_id: String) -> Res<()> {
+    eng(&state).stop_run(&project_id)
+}
+
+#[tauri::command]
+fn pause_all(state: tauri::State<AppState>) -> Res<()> {
+    eng(&state).pause_all()
+}
+
+#[tauri::command]
+fn resume_all(state: tauri::State<AppState>) -> Res<()> {
+    eng(&state).resume_all()
+}
+
+#[tauri::command]
+fn stop_all(state: tauri::State<AppState>) -> Res<()> {
+    eng(&state).stop_all()
+}
+
+#[tauri::command]
+fn resume_claude(state: tauri::State<AppState>) -> Res<()> {
+    eng(&state).resume_claude()
+}
+
+#[tauri::command]
+fn get_run_events(state: tauri::State<AppState>, run_id: String, include_raw: bool) -> Res<Vec<model::RunEvent>> {
+    eng(&state).run_events(&run_id, include_raw)
+}
+
+#[tauri::command]
+fn get_settings(state: tauri::State<AppState>) -> Res<model::Settings> {
+    Ok(eng(&state).settings())
+}
+
+#[tauri::command]
+fn save_settings(state: tauri::State<AppState>, settings: model::Settings) -> Res<model::Settings> {
+    eng(&state).save_settings(settings)
+}
+
+#[tauri::command]
+fn export_project(state: tauri::State<AppState>, project_id: String, dest: Option<String>) -> Res<String> {
+    eng(&state).export_project(&project_id, dest)
+}
+
+/// Setup diagnostics: Ollama, installed models, Claude Code CLI and login.
+#[tauri::command]
+async fn diagnostics(state: tauri::State<'_, AppState>) -> Res<Value> {
+    let e = eng(&state);
+    let s = e.settings();
+    let o = ollama::Ollama::new(&s.ollama_url);
+    let version = o.version().await;
+    let mut models_json = vec![];
+    let mut loaded = vec![];
+    if version.is_ok() {
+        if let Ok(models) = o.list_models().await {
+            for m in models {
+                let details = o.show(&m.name).await.unwrap_or_default();
+                models_json.push(json!({ "info": m, "capabilities": details.capabilities, "context_length": details.context_length }));
+            }
+        }
+        loaded = o.loaded().await.unwrap_or_default().into_iter().map(|m| json!({ "name": m.get("name"), "size_vram": m.get("size_vram"), "context_length": m.get("context_length"), "expires_at": m.get("expires_at") })).collect();
+    }
+    let path = e.tool_path.clone();
+    let explicit = s.claude_path.clone();
+    let claude = tokio::task::spawn_blocking(move || claude::diagnose(explicit.as_deref(), &path)).await.map_err(|e| e.to_string())?;
+    let node = claude::find_in_path("node", &e.tool_path).map(|p| p.display().to_string());
+    let npx = claude::find_in_path("npx", &e.tool_path).map(|p| p.display().to_string());
+    Ok(json!({
+        "ollama": { "url": s.ollama_url, "ok": version.is_ok(), "version": version.as_ref().ok(), "error": version.err(), "models": models_json, "loaded": loaded },
+        "selected_model": s.model,
+        "claude": claude,
+        "tools": { "node": node, "npx": npx },
+        "data_dir": e.data_dir.display().to_string(),
+        "tool_path": e.tool_path,
+    }))
+}
+
+pub fn run() {
+    let shutting_down = Arc::new(AtomicBool::new(false));
+    let sd_window = shutting_down.clone();
+    let sd_exit = shutting_down.clone();
+    let app = tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+            if let Some(w) = app.get_webview_window("main") {
+                let _ = w.unminimize();
+                let _ = w.set_focus();
+            }
+        }))
+        .plugin(tauri_plugin_dialog::init())
+        .setup(|app| {
+            let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+            std::fs::create_dir_all(&data_dir)?;
+            // Second guard besides the single-instance plugin: an exclusive lock
+            // on the data directory so two processes can never run one queue.
+            let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(data_dir.join(config::LOCK_FILE))?;
+            if fs2::FileExt::try_lock_exclusive(&lock).is_err() {
+                return Err(format!("{} is already running.", config::APP_NAME).into());
+            }
+            let conn = db::open(&data_dir.join(config::DB_FILE)).map_err(|e| e.to_string())?;
+            let handle = app.handle().clone();
+            let sink: engine::Sink = Arc::new(move |v: Value| {
+                let _ = handle.emit(config::EVENT_CHANNEL, v);
+            });
+            let tool_path = claude::resolve_tool_path();
+            let engine = Engine::new(conn, sink, data_dir, tool_path);
+            if let Ok(n) = engine.recover() {
+                if n > 0 {
+                    eprintln!("recovered {n} interrupted run(s)");
+                }
+            }
+            let e2 = engine.clone();
+            tauri::async_runtime::spawn(async move { e2.start_scheduler() });
+            app.manage(AppState { engine, _lock: lock });
+            Ok(())
+        })
+        .on_window_event(move |window, event| {
+            // Closing the main window quits: owned work is cancelled and saved
+            // as interrupted so nothing keeps running invisibly.
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if !sd_window.swap(true, Ordering::SeqCst) {
+                    api.prevent_close();
+                    let app = window.app_handle().clone();
+                    let engine = app.state::<AppState>().engine.clone();
+                    tauri::async_runtime::spawn(async move {
+                        engine.shutdown().await;
+                        app.exit(0);
+                    });
+                }
+            }
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_dashboard, get_project, configure_project, inspect_folder, update_project, remove_project,
+            send_message, stop_generation, save_prd, get_prd_version, save_task, cancel_task, retry_task,
+            start_building, pause_project, resume_project, stop_run, pause_all, resume_all, stop_all,
+            resume_claude, get_run_events, get_settings, save_settings, export_project, diagnostics
+        ])
+        .build(tauri::generate_context!())
+        .expect("error while building app");
+
+    app.run(move |handle, event| {
+        if let tauri::RunEvent::ExitRequested { api, .. } = event {
+            if !sd_exit.swap(true, Ordering::SeqCst) {
+                api.prevent_exit();
+                let handle = handle.clone();
+                let engine = handle.state::<AppState>().engine.clone();
+                tauri::async_runtime::spawn(async move {
+                    engine.shutdown().await;
+                    handle.exit(0);
+                });
+            }
+        }
+    });
+}
