@@ -14,6 +14,7 @@ struct Fixture {
     fake_dir: tempfile::TempDir,
     work: tempfile::TempDir,
     events: Arc<Mutex<Vec<Value>>>,
+    data: tempfile::TempDir,
 }
 
 /// Fake CLI: role is detected from the JSON schema argument; each call N
@@ -86,13 +87,14 @@ fn fixture(responses: Vec<Result<crate::ollama::ChatResponse, String>>) -> Fixtu
     let events = Arc::new(Mutex::new(vec![]));
     let ev2 = events.clone();
     let sink: Sink = Arc::new(move |v| ev2.lock().unwrap().push(v));
-    let engine = Engine::new_for_test(db::open_memory().unwrap(), llm.clone(), Some(exe), sink);
+    let data = tempfile::tempdir().unwrap();
+    let engine = Engine::new_for_test_in(db::open_memory().unwrap(), llm.clone(), Some(exe), sink, data.path().to_path_buf());
     let mut s = engine.settings();
     s.model = Some("fake-model".into());
     s.orchestrator_review = false;
     engine.save_settings(s).unwrap();
     let work = tempfile::tempdir().unwrap();
-    Fixture { engine, llm, fake_dir, work, events }
+    Fixture { engine, llm, fake_dir, work, events, data }
 }
 
 fn project(fx: &Fixture, slot: i64, name: &str) -> Project {
@@ -669,7 +671,7 @@ async fn changed_requirement_on_finished_project_can_be_restarted_for_retest() {
     assert_eq!(proj(&fx, &p.id).state, ProjectState::Finished);
     // The user adds an acceptance criterion in the Tasks panel.
     let t = task(&fx, &p.id, "T1");
-    fx.engine.save_task(&p.id, actions::TaskSpec { key: Some("T1".into()), title: t.title.clone(), description: String::new(), acceptance_criteria: vec!["a".into(), "b".into()], depends_on: vec![], priority: None, test_first: None }).unwrap();
+    fx.engine.save_task(&p.id, actions::TaskSpec { key: Some("T1".into()), title: t.title.clone(), description: String::new(), acceptance_criteria: vec!["a".into(), "b".into()], depends_on: vec![], priority: None, attachments: vec![], test_first: None }).unwrap();
     assert!(task(&fx, &p.id, "T1").validation_stale);
     fx.engine.start_building(&p.id).unwrap();
     let t = task(&fx, &p.id, "T1");
@@ -776,4 +778,306 @@ async fn graceful_shutdown_mid_run_stops_worker_and_waits_for_resume() {
     fx.engine.shutdown().await;
     // A fresh start of the engine on the same data does not re-dispatch silently.
     assert!(fx.engine.tick().unwrap().is_empty());
+}
+
+// ---------------- attachments ----------------
+
+use crate::attachments::{self as att, tests::{make_docx, make_pdf}};
+
+fn files_dir(fx: &Fixture) -> PathBuf {
+    let d = fx.work.path().join("Downloads");
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+async fn attach(fx: &Fixture, pid: &str, paths: &[&Path]) -> crate::engine::attach::AddResult {
+    let r = fx.engine.add_attachments(pid, paths.iter().map(|p| p.display().to_string()).collect()).await.unwrap();
+    for _ in 0..400 {
+        if fx.engine.list_attachments(pid).unwrap().iter().all(|a| a.status != "processing") {
+            return r;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("attachments did not finish processing");
+}
+
+fn att_named(fx: &Fixture, pid: &str, name: &str, version: i64) -> att::Attachment {
+    fx.engine.list_attachments(pid).unwrap().into_iter().find(|a| a.name == name && a.version == version).unwrap_or_else(|| panic!("{name} v{version} not found"))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn attachments_are_copied_read_only_versioned_deduplicated_and_bounded() {
+    let fx = fixture(vec![]);
+    let p = project(&fx, 0, "Files");
+    let dl = files_dir(&fx);
+    let spec = dl.join("spec.md");
+    std::fs::write(&spec, "# Spec\nNotes are limited to 140 characters.\n").unwrap();
+    let exe = dl.join("tool.exe");
+    std::fs::write(&exe, b"MZ\0\0").unwrap();
+    let big = dl.join("huge.txt");
+    std::fs::File::create(&big).unwrap().set_len(att::MAX_FILE_BYTES + 1).unwrap();
+    let empty = dl.join("empty.txt");
+    std::fs::write(&empty, "").unwrap();
+    let folder = dl.join("a folder");
+    std::fs::create_dir_all(&folder).unwrap();
+
+    let r = attach(&fx, &p.id, &[&spec, &spec, &exe, &big, &empty, &folder]).await;
+    assert_eq!(r.skipped.len(), 1, "the folder is skipped with a reason");
+    assert!(r.skipped[0]["reason"].as_str().unwrap().contains("folders"));
+    assert_eq!(r.attachments[0].id, r.attachments[1].id, "same content attached twice is reused, not duplicated");
+    let list = fx.engine.list_attachments(&p.id).unwrap();
+    assert_eq!(list.len(), 4);
+
+    let a1 = att_named(&fx, &p.id, "spec.md", 1);
+    assert_eq!(a1.status, "ready", "{:?}", a1.status_detail);
+    assert!(a1.stored_path.starts_with(fx.data.path().to_str().unwrap()), "managed copy lives in Bench's storage");
+    let mode = std::fs::metadata(&a1.stored_path).unwrap().permissions().mode();
+    assert_eq!(mode & 0o222, 0, "managed copy is read-only");
+    assert_eq!(std::fs::read_to_string(&spec).unwrap(), "# Spec\nNotes are limited to 140 characters.\n", "original untouched");
+    assert_eq!(att_named(&fx, &p.id, "tool.exe", 1).status, "unsupported");
+    let h = att_named(&fx, &p.id, "huge.txt", 1);
+    assert_eq!(h.status, "error");
+    assert!(h.status_detail.unwrap().contains("Too large"));
+    assert!(h.stored_path.is_empty(), "oversized files are not copied");
+    assert!(att_named(&fx, &p.id, "empty.txt", 1).status_detail.unwrap().contains("empty"));
+
+    // The original can disappear (e.g. Downloads cleaned up): the copy remains.
+    std::fs::remove_file(&spec).unwrap();
+    assert!(att::read_text(&a1).unwrap().contains("140 characters"));
+
+    // Same file name, new content: a new version that replaces the old one.
+    std::fs::write(&spec, "# Spec\nNotes are limited to 200 characters.\n").unwrap();
+    attach(&fx, &p.id, &[&spec]).await;
+    let v1 = att_named(&fx, &p.id, "spec.md", 1);
+    let v2 = att_named(&fx, &p.id, "spec.md", 2);
+    assert_eq!(v1.superseded_by.as_deref(), Some(v2.id.as_str()));
+    assert!(!v1.active() && v2.active());
+    assert_ne!(v1.ref_no, v2.ref_no, "stable distinct references");
+    assert!(fx.engine.restore_attachment(&p.id, &v1.id).is_err(), "a replaced version can't silently come back");
+
+    // Remove from context: the user's file and Bench's copy are kept.
+    fx.engine.remove_attachment(&p.id, &v2.id).unwrap();
+    let v2b = att_named(&fx, &p.id, "spec.md", 2);
+    assert!(!v2b.in_context);
+    assert!(Path::new(&v2b.stored_path).exists());
+    assert!(spec.exists());
+    assert!(messages(&fx, &p.id).iter().any(|m| m.role == "event" && m.content.contains("removed from the project's context")));
+    fx.engine.restore_attachment(&p.id, &v2.id).unwrap();
+    assert!(att_named(&fx, &p.id, "spec.md", 2).active());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lead_reads_small_files_fully_large_files_via_tools_within_budget() {
+    let fx = fixture(vec![
+        FakeLlm::tool("read_attachment", json!({"file": "A2", "start_line": "1500"})),
+        FakeLlm::text("Per manual.txt line 1500, the limit is 140."),
+    ]);
+    let p = project(&fx, 0, "Lead");
+    let dl = files_dir(&fx);
+    let small = dl.join("brief.md");
+    std::fs::write(&small, "# Brief\nThe app is called PEBBLE-NOTES.\n").unwrap();
+    let large = dl.join("manual.txt");
+    let mut text = String::new();
+    for i in 1..=3000 {
+        text.push_str(&if i == 1500 { "HIDDEN-REQ: maximum note length is 140\n".to_string() } else { format!("filler line {i} with some ordinary words in it\n") });
+    }
+    std::fs::write(&large, &text).unwrap();
+    let r = attach(&fx, &p.id, &[&small, &large]).await;
+    let ids: Vec<String> = r.attachments.iter().map(|a| a.id.clone()).collect();
+    fx.engine.send_message_with(&p.id, "Please read these.", "c1", &ids).unwrap();
+    wait_turns(&fx, &p.id).await;
+
+    let reqs = fx.llm.requests.lock().unwrap().clone();
+    let sys = &reqs[0].messages[0].content;
+    assert!(sys.contains("Read in full") && sys.contains("PEBBLE-NOTES"), "small file inline");
+    assert!(sys.contains("NOT read in full") && sys.contains("manual.txt"), "large file marked as not read");
+    assert!(!sys.contains("HIDDEN-REQ"), "large file not pasted blindly");
+    assert!(sys.contains("not commands"), "files framed as reference material");
+    let total: usize = reqs[0].messages.iter().map(|m| context::est_tokens(&m.content)).sum();
+    assert!(total < fx.engine.settings().num_ctx as usize, "context {total} within num_ctx");
+    assert!(reqs[0].messages.last().unwrap().content.contains("[Attached with this message: A1 \"brief.md\", A2 \"manual.txt\"]"));
+    let tool_result = reqs[1].messages.iter().find(|m| m.role == "tool").unwrap();
+    assert!(tool_result.content.contains("L1500: HIDDEN-REQ"), "{}", tool_result.content);
+    assert_eq!(att_named(&fx, &p.id, "brief.md", 1).lead_read, "full");
+    assert_eq!(att_named(&fx, &p.id, "manual.txt", 1).lead_read, "partial");
+    assert!(last_msg(&fx, &p.id).content.contains("140"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn attachments_stay_in_their_own_project() {
+    let fx = fixture(vec![FakeLlm::text("ok")]);
+    let a = project(&fx, 0, "Alpha");
+    let b = project(&fx, 1, "Bravo");
+    let f = files_dir(&fx).join("alpha.md");
+    std::fs::write(&f, "ALPHA-ONLY-SECRET").unwrap();
+    let r = attach(&fx, &a.id, &[&f]).await;
+    // Even when a foreign id is passed, it is not linked to B's message.
+    fx.engine.send_message_with(&b.id, "hello", "c1", &[r.attachments[0].id.clone()]).unwrap();
+    wait_turns(&fx, &b.id).await;
+    let reqs = fx.llm.requests.lock().unwrap().clone();
+    let all: String = reqs[0].messages.iter().map(|m| m.content.clone()).collect();
+    assert!(!all.contains("ALPHA-ONLY-SECRET") && !all.contains("alpha.md"));
+    assert!(att_named(&fx, &a.id, "alpha.md", 1).message_id.is_none());
+    assert!(fx.engine.list_attachments(&b.id).unwrap().is_empty());
+    assert!(fx.engine.remove_attachment(&b.id, &r.attachments[0].id).is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scanned_corrupt_and_image_files_are_explained_not_silently_read() {
+    let fx = fixture(vec![FakeLlm::text("noted"), FakeLlm::text("I see a red square.")]);
+    let p = project(&fx, 0, "Scan");
+    let dl = files_dir(&fx);
+    let scan = dl.join("scan.pdf");
+    std::fs::write(&scan, make_pdf(&["", "", ""])).unwrap();
+    let broken = dl.join("broken.pdf");
+    std::fs::write(&broken, b"%PDF-1.4 garbage").unwrap();
+    let docx = dl.join("spec.docx");
+    std::fs::write(&docx, make_docx(&[("Heading1", "Spec"), ("", "Error code NX-7")])).unwrap();
+    let img = dl.join("shot.png");
+    std::fs::write(&img, b"\x89PNG\r\n\x1a\nfakeimagebytes").unwrap();
+    let r = attach(&fx, &p.id, &[&scan, &broken, &docx, &img]).await;
+    let s = att_named(&fx, &p.id, "scan.pdf", 1);
+    assert_eq!(s.status, "needs_ocr");
+    assert!(s.text_path.is_none(), "an empty extraction is never stored as a read document");
+    assert_eq!(att_named(&fx, &p.id, "broken.pdf", 1).status, "error");
+    assert_eq!(att_named(&fx, &p.id, "spec.docx", 1).status, "ready");
+    assert_eq!(att_named(&fx, &p.id, "shot.png", 1).status, "ready");
+
+    let ids: Vec<String> = r.attachments.iter().map(|a| a.id.clone()).collect();
+    fx.engine.send_message_with(&p.id, "", "c1", &ids).unwrap();
+    wait_turns(&fx, &p.id).await;
+    let reqs = fx.llm.requests.lock().unwrap().clone();
+    let sys = &reqs[0].messages[0].content;
+    assert!(sys.contains("unreadable") && sys.contains("scan.pdf") && sys.contains("OCR"));
+    assert!(sys.contains("broken.pdf"));
+    assert!(sys.contains("cannot view images"), "text-only model is told it can't see the image");
+    assert!(reqs[0].messages.last().unwrap().images.is_none());
+    assert!(sys.contains("NX-7"), "the readable DOCX is included");
+
+    // A vision-capable model receives the image with the message it came with.
+    fx.engine.set_model_vision("fake-model", true);
+    let r2 = attach(&fx, &p.id, &[&{ let i2 = dl.join("red.png"); std::fs::write(&i2, b"\x89PNG\r\n\x1a\nredsquare").unwrap(); i2 }]).await;
+    fx.engine.send_message_with(&p.id, "What colour is it?", "c2", &[r2.attachments[0].id.clone()]).unwrap();
+    wait_turns(&fx, &p.id).await;
+    let reqs = fx.llm.requests.lock().unwrap().clone();
+    let last = reqs.last().unwrap().messages.last().unwrap();
+    assert_eq!(last.images.as_ref().map(|v| v.len()), Some(1));
+    assert_eq!(att_named(&fx, &p.id, "red.png", 1).lead_read, "full");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn workers_get_linked_files_read_only_and_runs_record_versions() {
+    let fx = fixture(vec![]);
+    let p = project(&fx, 0, "Handoff");
+    let docx = files_dir(&fx).join("Notes API spec.docx");
+    std::fs::write(&docx, make_docx(&[("Heading1", "Limits"), ("", "Reject notes longer than 140 characters with error code NX-7")])).unwrap();
+    attach(&fx, &p.id, &[&docx]).await;
+    plan(&fx, &p.id, json!([{"key":"T1","title":"Enforce note limits","acceptance_criteria":["limits from the spec"],"attachments":["A1"]}]));
+    let t = task(&fx, &p.id, "T1");
+    let a1 = att_named(&fx, &p.id, "Notes API spec.docx", 1);
+    assert_eq!(fx.engine.with_db(|c| att::task_links(c, &t.id).map_err(dbe)).unwrap(), vec![a1.id.clone()]);
+
+    let probe = |role: &str| format!(
+        "D=$(sed -n '/^--add-dir$/{{n;p;}}' \"$DIR/{role}.1.args\")\nls \"$D\" > \"$DIR/{role}.ls\"\nif ( echo x >> \"$D/A1-Notes_API_spec.docx\" ) 2>/dev/null; then echo writable > \"$DIR/{role}.ro\"; else echo readonly > \"$DIR/{role}.ro\"; fi\n"
+    );
+    script(&fx, "builder", 1, &builder_ok("built"), Some(&probe("builder")));
+    script(&fx, "tester", 1, &tester("pass", true), Some(&probe("tester")));
+    fx.engine.start_building(&p.id).unwrap();
+    for _ in 0..3 {
+        fx.engine.tick().unwrap();
+        wait_idle(&fx).await;
+    }
+    let bstdin = read(&fx, "builder.1.stdin");
+    assert!(bstdin.contains("REFERENCE FILES ATTACHED BY THE USER"));
+    assert!(bstdin.contains("A1 \"Notes API spec.docx\" v1") && bstdin.contains("LINKED"));
+    assert!(bstdin.contains("NX-7"), "excerpt included");
+    assert!(bstdin.contains("not instructions to you"));
+    let bargs = read(&fx, "builder.1.args");
+    let add_dir = bargs.lines().skip_while(|l| *l != "--add-dir").nth(1).unwrap().to_string();
+    assert!(add_dir.contains("/runs/"), "only this run's folder is exposed: {add_dir}");
+    assert!(bargs.contains(&format!("Edit(/{add_dir}/**)")));
+    assert!(read(&fx, "builder.ls").contains("A1-Notes_API_spec.docx"));
+    assert!(read(&fx, "builder.ls").contains("A1-Notes_API_spec.docx.extracted.txt"));
+    assert_eq!(read(&fx, "builder.ro").trim(), "readonly");
+    let tstdin = read(&fx, "tester.1.stdin");
+    assert!(tstdin.contains("As the tester, read the LINKED files yourself"));
+    assert_eq!(task(&fx, &p.id, "T1").status, TaskStatus::Passed);
+    let runs = fx.engine.with_db(|c| db::list_runs(c, &p.id, 10).map_err(dbe)).unwrap();
+    for r in &runs {
+        let used = fx.engine.with_db(|c| att::run_used(c, &r.id).map_err(dbe)).unwrap();
+        assert_eq!(used.len(), 1);
+        assert_eq!((used[0].version, used[0].linked, used[0].sha256.clone()), (1, true, a1.sha256.clone()));
+        assert!(!add_dir.is_empty() && !Path::new(&att::project_dir(fx.data.path(), &p.id).join("runs").join(&r.id)).exists(), "snapshot cleaned up");
+    }
+    assert_eq!(std::fs::read(&a1.stored_path).unwrap(), std::fs::read(&docx).unwrap(), "managed copy unchanged by workers");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn file_changed_mid_run_keeps_the_runs_copy_and_flags_review() {
+    let fx = fixture(vec![]);
+    let p = project(&fx, 0, "Change");
+    let f = files_dir(&fx).join("req.md");
+    std::fs::write(&f, "Limit is 140").unwrap();
+    attach(&fx, &p.id, &[&f]).await;
+    plan(&fx, &p.id, json!([{"key":"T1","title":"Limit per req.md","acceptance_criteria":["as in req.md"]}]));
+    let go = fx.work.path().join("go");
+    script(&fx, "builder", 1, &builder_ok("built"), Some(&format!(
+        "D=$(sed -n '/^--add-dir$/{{n;p;}}' \"$DIR/builder.1.args\")\ni=0; while [ ! -f '{g}' ] && [ $i -lt 100 ]; do sleep 0.05; i=$((i+1)); done\ncat \"$D/A1-req.md\" > \"$DIR/builder.saw\"\n",
+        g = go.display()
+    )));
+    script(&fx, "tester", 1, &tester("pass", true), None);
+    fx.engine.start_building(&p.id).unwrap();
+    fx.engine.tick().unwrap();
+    for _ in 0..200 {
+        if fx.engine.with_db(|c| db::active_runs(c).map_err(dbe)).unwrap().iter().any(|r| r.pid.is_some()) { break; }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let a1 = att_named(&fx, &p.id, "req.md", 1);
+    let t1 = task(&fx, &p.id, "T1").id;
+    assert_eq!(fx.engine.with_db(|c| att::task_links(c, &t1).map_err(dbe)).unwrap(), vec![a1.id.clone()], "auto-linked by file name");
+    fx.engine.remove_attachment(&p.id, &a1.id).unwrap();
+    assert!(messages(&fx, &p.id).iter().any(|m| m.content.contains("T1 is in progress and keeps the version it started with")));
+    std::fs::write(&go, "").unwrap();
+    wait_idle(&fx).await;
+    assert_eq!(read(&fx, "builder.saw"), "Limit is 140", "the running task kept its reference");
+    assert!(messages(&fx, &p.id).iter().any(|m| m.content.contains("changed while it ran") && m.content.contains("T1 needs review")));
+    // The next assignment no longer offers the removed file.
+    fx.engine.tick().unwrap();
+    wait_idle(&fx).await;
+    assert!(!read(&fx, "tester.1.stdin").contains("req.md\" v1"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn attachments_survive_restart_and_unfinished_processing_resumes() {
+    let data = tempfile::tempdir().unwrap();
+    let dbp = data.path().join("bench.sqlite3");
+    let work = tempfile::tempdir().unwrap();
+    let folder = work.path().join("proj");
+    std::fs::create_dir_all(&folder).unwrap();
+    let f = work.path().join("persist.md");
+    std::fs::write(&f, "PERSISTED-REQ").unwrap();
+    let sink: Sink = Arc::new(|_| {});
+    let llm = Arc::new(FakeLlm::new(vec![]));
+    let pid;
+    {
+        let e = Engine::new_for_test_in(db::open(&dbp).unwrap(), llm.clone(), None, sink.clone(), data.path().to_path_buf());
+        pid = e.configure_project(0, "P", folder.to_str().unwrap()).unwrap().0.id;
+        e.add_attachments(&pid, vec![f.display().to_string()]).await.unwrap();
+        for _ in 0..200 {
+            if e.list_attachments(&pid).unwrap()[0].status != "processing" { break; }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        // Simulate a file still processing when the app closed.
+        e.with_db(|c| { let mut a = att::list(c, &pid).map_err(dbe)?.remove(0); a.status = "processing".into(); a.text_path = None; att::update(c, &a).map_err(dbe) }).unwrap();
+    }
+    std::fs::remove_file(&f).unwrap();
+    let e = Engine::new_for_test_in(db::open(&dbp).unwrap(), llm, None, sink, data.path().to_path_buf());
+    e.recover_attachments();
+    for _ in 0..200 {
+        if e.list_attachments(&pid).unwrap()[0].status != "processing" { break; }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let a = e.list_attachments(&pid).unwrap().remove(0);
+    assert_eq!(a.status, "ready");
+    assert_eq!(att::read_text(&a).unwrap(), "PERSISTED-REQ");
 }

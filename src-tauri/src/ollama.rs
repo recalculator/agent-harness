@@ -18,11 +18,14 @@ pub struct ChatMsg {
     pub tool_calls: Option<Vec<Value>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_name: Option<String>,
+    /// Base64 images for vision-capable models (Ollama `images`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub images: Option<Vec<String>>,
 }
 
 impl ChatMsg {
     pub fn new(role: &str, content: impl Into<String>) -> Self {
-        ChatMsg { role: role.into(), content: content.into(), tool_calls: None, tool_name: None }
+        ChatMsg { role: role.into(), content: content.into(), tool_calls: None, tool_name: None, images: None }
     }
 }
 

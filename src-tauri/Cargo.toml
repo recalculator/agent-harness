@@ -29,6 +29,10 @@ sha2 = "0.10"
 fs2 = "0.4"
 thiserror = "2"
 tokio-util = "0.7"
+pdf-extract = "0.12"
+quick-xml = "0.42"
+base64 = "0.22"
+zip = { version = "4", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
 tempfile = "3"

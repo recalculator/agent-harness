@@ -1,4 +1,5 @@
 pub mod actions;
+pub mod attachments;
 pub mod claude;
 pub mod config;
 pub mod context;
@@ -87,8 +88,63 @@ fn install_panic_log(data_dir: &std::path::Path) {
 }
 
 #[tauri::command]
-fn send_message(state: tauri::State<AppState>, project_id: String, text: String, client_id: String) -> Res<model::Message> {
-    eng(&state).send_message(&project_id, &text, &client_id)
+fn send_message(state: tauri::State<AppState>, project_id: String, text: String, client_id: String, attachment_ids: Option<Vec<String>>) -> Res<model::Message> {
+    eng(&state).send_message_with(&project_id, &text, &client_id, &attachment_ids.unwrap_or_default())
+}
+
+/// Copying and hashing run off the UI thread (async command + blocking pool).
+#[tauri::command]
+async fn add_attachments(state: tauri::State<'_, AppState>, project_id: String, paths: Vec<String>) -> Res<engine::attach::AddResult> {
+    let e = eng(&state);
+    e.add_attachments(&project_id, paths).await
+}
+
+#[tauri::command]
+fn list_attachments(state: tauri::State<AppState>, project_id: String) -> Res<Vec<attachments::Attachment>> {
+    eng(&state).list_attachments(&project_id)
+}
+
+#[tauri::command]
+fn remove_attachment(state: tauri::State<AppState>, project_id: String, attachment_id: String) -> Res<()> {
+    eng(&state).remove_attachment(&project_id, &attachment_id)
+}
+
+#[tauri::command]
+fn restore_attachment(state: tauri::State<AppState>, project_id: String, attachment_id: String) -> Res<()> {
+    eng(&state).restore_attachment(&project_id, &attachment_id)
+}
+
+fn ui_test_mode() -> bool {
+    std::env::var_os("BENCH_UI_SCRIPT").is_some()
+}
+
+/// Native multi-file picker. Under the native UI test runner only
+/// (BENCH_UI_SCRIPT set), BENCH_TEST_PICK_FILES (newline-separated paths)
+/// stands in for the macOS open panel, which automation cannot click.
+#[tauri::command]
+async fn pick_attachment_files(app: tauri::AppHandle) -> Res<Vec<String>> {
+    if ui_test_mode() {
+        if let Ok(list) = std::env::var("BENCH_TEST_PICK_FILES") {
+            return Ok(list.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect());
+        }
+    }
+    use tauri_plugin_dialog::DialogExt;
+    let picked = tauri::async_runtime::spawn_blocking(move || app.dialog().file().set_title("Attach files to this project").blocking_pick_files())
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(picked.unwrap_or_default().into_iter().filter_map(|f| f.into_path().ok()).map(|p| p.display().to_string()).collect())
+}
+
+/// Test runner only: deliver a drop to the webview exactly as Tauri does for a
+/// Finder drag (same event name and payload). Refused outside test mode.
+#[tauri::command]
+fn ui_test_drop(app: tauri::AppHandle, paths: Vec<String>) -> Res<()> {
+    if !ui_test_mode() {
+        return Err("only available to the native UI test runner".into());
+    }
+    let target = tauri::EventTarget::webview("main");
+    app.emit_to(target.clone(), "tauri://drag-enter", json!({ "paths": paths, "position": { "x": 500.0, "y": 500.0 } })).map_err(|e| e.to_string())?;
+    app.emit_to(target, "tauri://drag-drop", json!({ "paths": paths, "position": { "x": 500.0, "y": 500.0 } })).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -258,6 +314,7 @@ pub fn run() {
                     eprintln!("recovered {n} interrupted run(s)");
                 }
             }
+            engine.recover_attachments();
             let e2 = engine.clone();
             tauri::async_runtime::spawn(async move { e2.start_scheduler() });
             app.manage(AppState { engine, _lock: lock });
@@ -296,7 +353,8 @@ pub fn run() {
             get_dashboard, get_project, configure_project, inspect_folder, update_project, remove_project,
             send_message, stop_generation, save_prd, get_prd_version, save_task, cancel_task, retry_task,
             start_building, pause_project, resume_project, stop_run, pause_all, resume_all, stop_all,
-            resume_claude, get_run_events, get_settings, save_settings, export_project, diagnostics, ui_test_report, retry_reply
+            resume_claude, get_run_events, get_settings, save_settings, export_project, diagnostics, ui_test_report, retry_reply,
+            add_attachments, list_attachments, remove_attachment, restore_attachment, pick_attachment_files, ui_test_drop
         ])
         .build(tauri::generate_context!())
         .expect("error while building app");

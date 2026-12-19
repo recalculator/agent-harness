@@ -161,6 +161,58 @@ CREATE TABLE activity (
   text TEXT NOT NULL
 );
 "#,
+), (
+    2,
+    r#"
+CREATE TABLE attachments (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  ref_no INTEGER NOT NULL,
+  name TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  mime TEXT NOT NULL,
+  size_bytes INTEGER NOT NULL,
+  sha256 TEXT NOT NULL,
+  version INTEGER NOT NULL DEFAULT 1,
+  supersedes TEXT,
+  superseded_by TEXT,
+  status TEXT NOT NULL,
+  status_detail TEXT,
+  source_path TEXT NOT NULL,
+  stored_path TEXT NOT NULL,
+  text_path TEXT,
+  pages INTEGER,
+  lines INTEGER,
+  chars INTEGER,
+  truncated INTEGER NOT NULL DEFAULT 0,
+  outline TEXT NOT NULL DEFAULT '',
+  page_starts TEXT NOT NULL DEFAULT '[]',
+  in_context INTEGER NOT NULL DEFAULT 1,
+  message_id TEXT,
+  lead_read TEXT NOT NULL DEFAULT 'none',
+  lead_read_detail TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE (project_id, ref_no)
+);
+CREATE INDEX attachments_project ON attachments(project_id, ref_no);
+CREATE INDEX attachments_message ON attachments(message_id);
+CREATE TABLE task_attachments (
+  task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+  attachment_id TEXT NOT NULL REFERENCES attachments(id) ON DELETE CASCADE,
+  PRIMARY KEY (task_id, attachment_id)
+);
+CREATE TABLE run_attachments (
+  run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+  attachment_id TEXT NOT NULL,
+  name TEXT NOT NULL,
+  ref_no INTEGER NOT NULL,
+  version INTEGER NOT NULL,
+  sha256 TEXT NOT NULL,
+  linked INTEGER NOT NULL,
+  PRIMARY KEY (run_id, attachment_id)
+);
+"#,
 )];
 
 pub fn open(path: &Path) -> DbResult<Connection> {
@@ -805,7 +857,7 @@ pub fn list_activity(conn: &Connection, project_id: Option<&str>, limit: usize) 
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     pub fn sample_project(slot: i64, path: &str) -> Project {
@@ -833,10 +885,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("t.db");
         let c = open(&p).unwrap();
-        assert_eq!(schema_version(&c).unwrap(), 1);
+        assert_eq!(schema_version(&c).unwrap(), 2);
         drop(c);
         let c = open(&p).unwrap();
-        assert_eq!(schema_version(&c).unwrap(), 1);
+        assert_eq!(schema_version(&c).unwrap(), 2);
     }
 
     #[test]

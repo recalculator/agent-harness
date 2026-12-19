@@ -68,6 +68,9 @@ pub struct TaskSpec {
     pub priority: Option<i64>,
     #[serde(default)]
     pub test_first: Option<bool>,
+    /// Attached reference files this task's requirements come from ("A2" or a file name).
+    #[serde(default)]
+    pub attachments: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -83,6 +86,8 @@ pub enum Action {
     ProposeCompletion { summary: String },
     RecordDecision { kind: String, text: String },
     UpdateProgressSummary { summary: String },
+    ReadAttachment { file: String, page: Option<i64>, start_line: Option<i64>, end_line: Option<i64> },
+    SearchAttachments { query: String, file: Option<String> },
 }
 
 impl Action {
@@ -99,6 +104,8 @@ impl Action {
             Action::ProposeCompletion { .. } => "propose_completion",
             Action::RecordDecision { .. } => "record_decision",
             Action::UpdateProgressSummary { .. } => "update_progress_summary",
+            Action::ReadAttachment { .. } => "read_attachment",
+            Action::SearchAttachments { .. } => "search_attachments",
         }
     }
 }
@@ -140,7 +147,8 @@ pub fn tool_schemas(turn: TurnKind) -> Vec<Value> {
                     "acceptance_criteria": str_list("Checks the tester will verify"),
                     "depends_on": str_list("Keys of tasks that must pass first"),
                     "priority": { "type": "integer", "description": "1 high, 2 normal, 3 low" },
-                    "test_first": { "type": "boolean", "description": "Tester writes failing tests before the builder implements" }
+                    "test_first": { "type": "boolean", "description": "Tester writes failing tests before the builder implements" },
+                    "attachments": str_list("Attached reference files (e.g. A2 or the file name) whose requirements apply to this task; the builder and tester receive them")
                 },
                 "required": ["title", "acceptance_criteria"]
             }}},
@@ -167,6 +175,15 @@ pub fn tool_schemas(turn: TurnKind) -> Vec<Value> {
         tool("record_decision", "Save a decision or constraint the team must remember.", json!({
             "type": "object", "properties": { "kind": {"type":"string", "enum": ["decision", "constraint"]}, "text": {"type":"string"} }, "required": ["kind", "text"]
         })),
+        tool("read_attachment", "Read part of a file the user attached (reference material), with line numbers. Give a page (PDF) or a line range; at most 200 lines per call.", json!({
+            "type": "object", "properties": {
+                "file": {"type":"string", "description": "A2, or the file name"},
+                "page": {"type":"integer"}, "start_line": {"type":"integer"}, "end_line": {"type":"integer"}
+            }, "required": ["file"]
+        })),
+        tool("search_attachments", "Search the user's attached files for words; returns matching lines with file, page and line numbers.", json!({
+            "type": "object", "properties": { "query": {"type":"string"}, "file": {"type":"string", "description": "Optional: limit to one file"} }, "required": ["query"]
+        })),
         tool("update_progress_summary", "Replace the short running summary of project progress (kept across restarts).", json!({
             "type": "object", "properties": { "summary": {"type":"string"} }, "required": ["summary"]
         })),
@@ -187,6 +204,15 @@ fn req_str(a: &Value, k: &str) -> Result<String, String> {
         Some(Value::String(_)) => Err(format!("`{k}` must not be empty")),
         Some(_) => Err(format!("`{k}` must be a string")),
         None => Err(format!("missing required `{k}`")),
+    }
+}
+
+/// Small models sometimes send numbers as strings.
+fn opt_int(a: &Value, k: &str) -> Option<i64> {
+    match a.get(k) {
+        Some(Value::Number(n)) => n.as_i64(),
+        Some(Value::String(s)) => s.trim().parse().ok(),
+        _ => None,
     }
 }
 
@@ -233,6 +259,13 @@ pub fn parse(call: &ToolCall) -> Result<Action, String> {
         }
         "request_clarification" => Action::RequestClarification { question: req_str(a, "question")? },
         "mark_blocked" => Action::MarkBlocked { reason: req_str(a, "reason")?, key: opt_str(a, "key") },
+        "read_attachment" => Action::ReadAttachment {
+            file: req_str(a, "file")?,
+            page: opt_int(a, "page"),
+            start_line: opt_int(a, "start_line"),
+            end_line: opt_int(a, "end_line"),
+        },
+        "search_attachments" => Action::SearchAttachments { query: req_str(a, "query")?, file: opt_str(a, "file") },
         "propose_completion" => Action::ProposeCompletion { summary: req_str(a, "summary")? },
         "record_decision" => {
             let kind = req_str(a, "kind")?;
@@ -481,12 +514,43 @@ fn apply_inner(ctx: &ApplyCtx, action: &Action) -> Result<(String, Effects), Str
                 db::update_task(c, t).map_err(dbe)?;
                 updated.push(key.clone());
             }
+            // Link reference files: those named in `attachments`, plus any whose
+            // name or ref (A2) appears in the task text.
+            let active = crate::attachments::list_active(c, &project.id).map_err(dbe)?;
+            let mut link_notes = vec![];
+            for (key, s, _) in &resolved {
+                let Some(t) = tasks.iter().find(|t| &t.key == key) else { continue };
+                let mut ids: Vec<(String, String)> = vec![];
+                for want in &s.attachments {
+                    match crate::attachments::resolve(c, &project.id, want).map_err(dbe)? {
+                        Some(a) if a.active() => ids.push((a.id.clone(), a.label())),
+                        _ => link_notes.push(format!("{key}: no attached file matches `{want}`")),
+                    }
+                }
+                let hay = format!("{} {} {}", t.title, t.description, t.acceptance_criteria.join(" ")).to_lowercase();
+                for a in &active {
+                    let label = a.label().to_lowercase();
+                    let mentions_label = hay.split(|ch: char| !ch.is_ascii_alphanumeric()).any(|w| w == label);
+                    if hay.contains(&a.name.to_lowercase()) || mentions_label {
+                        ids.push((a.id.clone(), a.label()));
+                    }
+                }
+                ids.sort();
+                ids.dedup();
+                for (id, _) in &ids {
+                    crate::attachments::link_task(c, &t.id, id).map_err(dbe)?;
+                }
+                if !ids.is_empty() {
+                    link_notes.push(format!("{key} linked to {}", ids.iter().map(|(_, l)| l.clone()).collect::<Vec<_>>().join(", ")));
+                }
+            }
             fx.tasks_changed = true;
             fx.wake_scheduler = running;
             let mut parts = vec![];
             if !created.is_empty() { parts.push(format!("created {}", created.join(", "))); }
             if !updated.is_empty() { parts.push(format!("updated {}", updated.join(", "))); }
             if !deferred.is_empty() { parts.push(format!("{} in progress; changes will apply when the current run ends", deferred.join(", "))); }
+            if !link_notes.is_empty() { parts.push(link_notes.join("; ")); }
             format!("Tasks {}.", parts.join("; "))
         }
         Action::CancelTask { key, reason } => {
@@ -629,6 +693,8 @@ fn apply_inner(ctx: &ApplyCtx, action: &Action) -> Result<(String, Effects), Str
             db::update_project(c, &p).map_err(dbe)?;
             "Progress summary saved.".into()
         }
+        Action::ReadAttachment { file, page, start_line, end_line } => crate::attachments::tool_read(c, &project.id, file, *page, *start_line, *end_line)?,
+        Action::SearchAttachments { query, file } => crate::attachments::tool_search(c, &project.id, query, file.as_deref())?,
     };
     Ok((msg, fx))
 }

@@ -27,7 +27,7 @@ use tokio_util::sync::CancellationToken;
 
 pub type Sink = Arc<dyn Fn(Value) + Send + Sync>;
 
-const MAX_TOOL_ROUNDS: usize = 4;
+const MAX_TOOL_ROUNDS: usize = 6;
 const MAX_ACTION_ERRORS: usize = 2;
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -79,6 +79,8 @@ pub struct Engine {
     /// The reply currently streaming per project (message id, text so far), so a
     /// workspace opened mid-reply shows what was already written.
     streams: Mutex<HashMap<String, (String, String)>>,
+    /// model name -> whether Ollama reports the "vision" capability.
+    vision_cache: Mutex<HashMap<String, bool>>,
 }
 
 /// Mutex access that survives poisoning: one panicking task must not make
@@ -158,12 +160,17 @@ impl Engine {
             ws_cache: Mutex::new(HashMap::new()),
             rt,
             streams: Mutex::new(HashMap::new()),
+            vision_cache: Mutex::new(HashMap::new()),
         })
     }
 
     #[cfg(test)]
     pub fn new_for_test(conn: Connection, llm: Arc<dyn LlmProvider>, claude: Option<PathBuf>, sink: Sink) -> Arc<Self> {
-        let e = Engine::new(conn, sink, std::env::temp_dir(), "/usr/bin:/bin".into(), tokio::runtime::Handle::current());
+        Self::new_for_test_in(conn, llm, claude, sink, std::env::temp_dir())
+    }
+
+    pub fn new_for_test_in(conn: Connection, llm: Arc<dyn LlmProvider>, claude: Option<PathBuf>, sink: Sink, data_dir: PathBuf) -> Arc<Self> {
+        let e = Engine::new(conn, sink, data_dir, "/usr/bin:/bin".into(), tokio::runtime::Handle::current());
         let mut e = Arc::try_unwrap(e).ok().expect("fresh engine");
         *e.llm.wr() = llm;
         e.claude_override = claude;
@@ -297,6 +304,8 @@ impl Engine {
             t.cancel();
         }
         self.with_db(|c| db::delete_project(c, id).map_err(dbe))?;
+        // Bench's own copies only; the user's original files are never touched.
+        let _ = std::fs::remove_dir_all(crate::attachments::project_dir(&self.data_dir, id));
         self.emit("dashboard_changed", None, Value::Null);
         Ok(())
     }
@@ -304,16 +313,26 @@ impl Engine {
     // ---------------- chat / orchestrator ----------------
 
     pub fn send_message(self: &Arc<Self>, project_id: &str, text: &str, client_id: &str) -> Result<Message, String> {
-        let text = text.trim();
-        if text.is_empty() {
+        self.send_message_with(project_id, text, client_id, &[])
+    }
+
+    /// Send a chat message, optionally with attachments already added to this project.
+    pub fn send_message_with(self: &Arc<Self>, project_id: &str, text: &str, client_id: &str, attachment_ids: &[String]) -> Result<Message, String> {
+        let mut text = text.trim().to_string();
+        if text.is_empty() && attachment_ids.is_empty() {
             return Err("message is empty".into());
         }
+        if text.is_empty() {
+            text = "(Attached files, no message.)".into();
+        }
+        let text = text.as_str();
         let m = Message { id: new_id(), project_id: project_id.into(), role: "user".into(), content: truncate(text, 20_000), actions: None, metrics: None, created_at: now() };
         let inserted = self.with_db(|c| {
             db::get_project(c, project_id).map_err(dbe)?.ok_or("project not found")?;
             let ok = db::insert_message(c, &m, Some(client_id)).map_err(dbe)?;
             if ok {
                 db::answer_all_questions(c, project_id).map_err(dbe)?;
+                self.link_message_attachments(c, project_id, &m.id, attachment_ids)?;
             }
             Ok(ok)
         })?;
@@ -454,7 +473,9 @@ impl Engine {
     async fn turn_body(self: Arc<Self>, project_id: &str, kind: TurnKind, trigger: &str, trigger_in_history: bool, latest_user: Option<&str>, model: &str, settings: &Settings, cancel: CancellationToken) -> Result<(), String> {
         let project = self.with_db(|c| db::get_project(c, project_id).map_err(dbe)?.ok_or_else(|| "project not found".to_string()))?;
         let ws = self.workspace_summary(&project.path);
-        let mut messages = self.with_db(|c| context::build(c, &context::ContextInput { project: &project, workspace_summary: &ws, settings, trigger, trigger_in_history }))?;
+        self.wait_for_processing(project_id).await;
+        let vision = self.model_has_vision(model, settings).await;
+        let mut messages = self.with_db(|c| context::build(c, &context::ContextInput { project: &project, workspace_summary: &ws, settings, trigger, trigger_in_history, vision }))?;
         let tools = actions::tool_schemas(kind);
         let msg_id = new_id();
         let llm = self.llm.rd().clone();
@@ -526,6 +547,7 @@ impl Engine {
                 content: resp.content.clone(),
                 tool_calls: Some(resp.tool_calls.iter().map(|t| json!({ "function": { "name": t.name, "arguments": t.arguments } })).collect()),
                 tool_name: None,
+                images: None,
             });
             for call in &resp.tool_calls {
                 let outcome = actions::parse(call).and_then(|a| {
@@ -547,13 +569,13 @@ impl Engine {
                         if fx.wake_scheduler {
                             self.wake.notify_one();
                         }
-                        messages.push(ChatMsg { role: "tool".into(), content: format!("OK: {msg}"), tool_calls: None, tool_name: Some(call.name.clone()) });
+                        messages.push(ChatMsg { role: "tool".into(), content: format!("OK: {msg}"), tool_calls: None, tool_name: Some(call.name.clone()), images: None });
                     }
                     Err(e) => {
                         errors += 1;
                         action_log.push(json!({ "name": call.name, "ok": false, "result": e }));
                         self.emit("action", Some(project_id), json!({ "name": call.name, "ok": false, "result": e }));
-                        messages.push(ChatMsg { role: "tool".into(), content: format!("REJECTED: {e}. Nothing was changed. Fix the arguments or explain to the user."), tool_calls: None, tool_name: Some(call.name.clone()) });
+                        messages.push(ChatMsg { role: "tool".into(), content: format!("REJECTED: {e}. Nothing was changed. Fix the arguments or explain to the user."), tool_calls: None, tool_name: Some(call.name.clone()), images: None });
                     }
                 }
             }
@@ -1154,13 +1176,21 @@ impl Engine {
         let session_id = match &session { SessionMode::New(s) | SessionMode::Resume(s) => s.clone() };
 
         let ws = self.workspace_summary(&project.path);
+        let (att_dir, att_refs) = match self.prepare_run_attachments(run_id, &pid, &task.id) {
+            Ok(x) => x,
+            Err(e) => {
+                self.activity(Some(&pid), "warn", &format!("Reference files could not be prepared for this run: {e}"));
+                (None, vec![])
+            }
+        };
         let assignment = Assignment {
             project: &project, task: &task, all_tasks: &all_tasks, prd: prd.as_ref(), decisions: &decisions,
             workspace_summary: &ws, last_builder_handoff: last_handoff.as_ref(), playwright_workers: settings.playwright_workers,
+            attachments: &att_refs,
         };
         let prompt = if role == Role::Builder { worker::builder_prompt(&assignment) } else { worker::tester_prompt(&assignment, phase) };
         let name = format!("{}:{}:{}", crate::config::APP_NAME.to_lowercase(), project.name, role);
-        let args = worker::claude_args(role, &session, &project.allowed_commands, settings.claude_model.as_deref(), &name);
+        let args = worker::claude_args(role, &session, &project.allowed_commands, settings.claude_model.as_deref(), &name, att_dir.as_deref());
 
         let root = PathBuf::from(&project.path);
         let before = { let r = root.clone(); tokio::task::spawn_blocking(move || workspace::snapshot(&r)).await.map_err(|e| e.to_string())? };
@@ -1169,7 +1199,7 @@ impl Engine {
         run.fingerprint_before = Some(workspace::fingerprint(&before));
         self.with_db(|c| {
             db::update_run(c, &run).map_err(dbe)?;
-            db::insert_run_event(c, run_id, "start", &format!("{role_label} started on {} ({})", task.key, if matches!(session, SessionMode::New(_)) { "new session" } else { "resumed session" }), Some(&format!("{} {}", exe.display(), args.iter().map(|a| if a.len() > 120 { format!("{}…", &a[..60]) } else { a.clone() }).collect::<Vec<_>>().join(" ")))).map_err(dbe)
+            db::insert_run_event(c, run_id, "start", &format!("{role_label} started on {} ({})", task.key, if matches!(session, SessionMode::New(_)) { "new session" } else { "resumed session" }), Some(&format!("{} {}", exe.display(), args.iter().map(|a| if a.len() > 120 { truncate(a, 60) } else { a.clone() }).collect::<Vec<_>>().join(" ")))).map_err(dbe)
         })?;
         self.changed(&pid);
 
@@ -1370,11 +1400,17 @@ impl Engine {
             run.summary = Some(truncate(out.stderr_tail.trim(), 600));
         }
 
+        let att_note = self.finish_run_attachments(run_id, &pid, &mut task_now);
         let fingerprint = run.fingerprint_after.clone();
         let prd_v = run.prd_version;
         let task_id = task.id.clone();
         self.with_db(|c| {
             let tx = c.unchecked_transaction().map_err(dbe)?;
+            if let Some(n) = &att_note {
+                db::insert_run_event(c, run_id, "attachments", n, None).map_err(dbe)?;
+                let m = Message { id: new_id(), project_id: pid.clone(), role: "event".into(), content: n.clone(), actions: None, metrics: None, created_at: now() };
+                db::insert_message(c, &m, None).map_err(dbe)?;
+            }
             db::update_run(c, &run).map_err(dbe)?;
             db::update_task(c, &task_now).map_err(dbe)?;
             for e in &evidence_rows {
@@ -1497,6 +1533,7 @@ impl Engine {
         let pending = self.turns_pending.lk().get(id).copied().unwrap_or(0);
         let waiting = self.waiting.lk().iter().find(|(p, _)| p == id).map(|(_, w)| w.clone());
         let streaming = self.streams.lk().get(id).map(|(mid, text)| json!({ "id": mid, "text": text }));
+        let lead_vision = self.settings().model.as_ref().and_then(|m| self.vision_cache.lk().get(m).copied());
         let ws = {
             let path = self.with_db(|c| Ok(db::get_project(c, id).map_err(dbe)?.map(|p| p.path)))?.ok_or("project not found")?;
             workspace::inspect(&path)
@@ -1519,8 +1556,34 @@ impl Engine {
                 "orchestrator_pending": pending,
                 "waiting": waiting,
                 "streaming": streaming,
+                "attachments": crate::attachments::list(c, id).map_err(dbe)?,
+                "task_attachments": crate::attachments::project_links(c, id).map_err(dbe)?,
+                "lead_vision": lead_vision,
             }))
         })
+    }
+
+    /// Whether the lead model accepts images (Ollama "vision" capability). Cached.
+    async fn model_has_vision(&self, model: &str, settings: &Settings) -> bool {
+        if let Some(v) = self.vision_cache.lk().get(model).copied() {
+            return v;
+        }
+        if self.fixed_llm {
+            return false;
+        }
+        match Ollama::new(&settings.ollama_url).show(model).await {
+            Ok(d) => {
+                let v = d.capabilities.iter().any(|c| c == "vision");
+                self.vision_cache.lk().insert(model.to_string(), v);
+                v
+            }
+            Err(_) => false,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn set_model_vision(&self, model: &str, v: bool) {
+        self.vision_cache.lk().insert(model.to_string(), v);
     }
 
     pub fn run_events(&self, run_id: &str, include_raw: bool) -> Result<Vec<RunEvent>, String> {
@@ -1557,6 +1620,7 @@ impl Engine {
     }
 }
 
+pub mod attach;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
