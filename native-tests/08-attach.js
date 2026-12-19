@@ -4,6 +4,7 @@
 // ui_test_drop delivers Tauri's own drag-drop event with real file paths.
 const F = "/private/tmp/claude-501/s/985942868234/scratchpad/native/attfix";
 const SAMPLES = ["/private/tmp/claude-501/s/985942868234/scratchpad/native/attsamples/a", "/private/tmp/claude-501/s/985942868234/scratchpad/native/attsamples/b"];
+const dropReady = () => waitFor(() => q('[data-testid="composer-box"][data-drop-ready="yes"]'), 8000, "drop listener ready");
 const pendingChips = () => qa('[data-testid="pending-attachments"] [data-testid="attachment-chip"]');
 const chipInfo = (el) => el.getAttribute("data-status") + " | " + el.innerText.replace(/\s+/g, " ").slice(0, 200);
 const detail = async (i) => { const d = await inv("get_dashboard"); return inv("get_project", { projectId: d.slots[i].project.id }); };
@@ -36,6 +37,7 @@ await run("Attach button (multi-select) shows name, type, size and status for ea
 });
 
 await run("drag-and-drop adds more files to the same pending message", async () => {
+  await dropReady();
   await inv("ui_test_drop", { paths: [F + "/Downloads/operations-manual.txt", F + "/Downloads/red-square.png"] });
   await waitProcessed(13);
   log("  dropped: " + pendingChips().slice(-2).map(chipInfo).join(" || "));
@@ -79,12 +81,14 @@ await run("remove a file from context (original kept)", async () => {
 
 await run("same file name with new content becomes v2; identical content is not duplicated", async () => {
   const before = (await detail(0)).attachments.length;
+  await dropReady();
   await inv("ui_test_drop", { paths: [F + "/Other/spec.md"] });
   await waitFor(() => qa('[data-testid="file-row"]').length === before + 1, 15000, "v2 row");
   const d = await detail(0);
   const v = d.attachments.filter((a) => a.name === "spec.md").map((a) => "v" + a.version + (a.superseded_by ? " replaced" : " active"));
   log("  spec.md versions: " + v.join(", "));
   if (!v.includes("v1 replaced") || !v.includes("v2 active")) throw new Error("versioning wrong");
+  await dropReady();
   await inv("ui_test_drop", { paths: [F + "/Downloads/data.csv"] });
   await sleep(2500);
   const after = (await detail(0)).attachments.length;
@@ -109,6 +113,7 @@ await run("vision model sees an image; text model is told it can't", async () =>
   const s = await inv("get_settings"); s.model = "gemma3:4b"; await inv("save_settings", { settings: s });
   await openRoom(0);
   click(tab("Files"));
+  await dropReady();
   await inv("ui_test_drop", { paths: [F + "/Downloads/red-square.png"] });
   await sleep(1500);
   // Identical image is already attached: the drop re-selects it for this message.

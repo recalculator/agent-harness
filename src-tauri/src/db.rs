@@ -950,3 +950,14 @@ pub(crate) mod tests {
         assert_eq!(get_prd_version(&c, &p.id, 1).unwrap().unwrap().content, "a");
     }
 }
+
+/// Opt-in: BENCH_DB_COPY=<path to a COPY> cargo test migrate_a_copy -- --ignored --nocapture
+#[cfg(test)]
+#[test]
+#[ignore]
+fn migrate_a_copy() {
+    let p = std::env::var("BENCH_DB_COPY").expect("set BENCH_DB_COPY");
+    let c = open(std::path::Path::new(&p)).unwrap();
+    let n = |sql: &str| -> i64 { c.query_row(sql, [], |r| r.get(0)).unwrap() };
+    println!("schema={} projects={} messages={} attachments={}", n("SELECT max(version) FROM schema_migrations"), n("SELECT count(*) FROM projects"), n("SELECT count(*) FROM messages"), n("SELECT count(*) FROM attachments"));
+}

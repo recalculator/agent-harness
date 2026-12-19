@@ -3,6 +3,7 @@
 // -> real Claude builder implements it -> real Claude tester verifies it.
 const W = "/private/tmp/claude-501/s/985942868234/scratchpad/native/attwf";
 const detail = async (i) => { const d = await inv("get_dashboard"); return inv("get_project", { projectId: d.slots[i].project.id }); };
+const dropReady = () => waitFor(() => q('[data-testid="composer-box"][data-drop-ready="yes"]'), 8000, "drop listener ready");
 const pendingChips = () => qa('[data-testid="pending-attachments"] [data-testid="attachment-chip"]');
 await run("setup", async () => {
   await waitFor(() => q('[data-testid="room-0"]'), 10000, "app ready"); await closeModal();
@@ -12,6 +13,7 @@ await run("setup", async () => {
 });
 await run("attach the requirements document by drag-and-drop and ask the lead to plan from it", async () => {
   await openRoom(0);
+  await dropReady();
   await inv("ui_test_drop", { paths: [W + "/docs/Notes API requirements.docx"] });
   await waitFor(() => pendingChips().length === 1 && pendingChips()[0].getAttribute("data-status") === "ready", 30000, "docx ready");
   const n = bubbles().filter((b) => !b.cls.includes("streaming")).length;

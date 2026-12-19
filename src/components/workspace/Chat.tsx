@@ -93,6 +93,7 @@ export function Chat({ detail, stream, onError }: { detail: ProjectDetail; strea
   };
   const latestAdd = useRef(addPaths);
   latestAdd.current = addPaths;
+  const [dropReady, setDropReady] = useState(false);
   useEffect(() => {
     let off: (() => void) | undefined;
     let dead = false;
@@ -103,8 +104,8 @@ export function Chat({ detail, stream, onError }: { detail: ProjectDetail; strea
         setDragging(false);
         latestAdd.current(e.paths ?? []);
       }
-    }).then((u) => { if (dead) u(); else off = u; });
-    return () => { dead = true; off?.(); };
+    }).then((u) => { if (dead) u(); else { off = u; setDropReady(true); } });
+    return () => { dead = true; setDropReady(false); off?.(); };
   }, [p.id]);
 
   const send = async () => {
@@ -162,7 +163,7 @@ export function Chat({ detail, stream, onError }: { detail: ProjectDetail; strea
           <span className="muted">Reply below to answer.</span>
         </div>
       )}
-      <div className={`composer ${dragging ? "dragging" : ""}`} data-testid="composer-box">
+      <div className={`composer ${dragging ? "dragging" : ""}`} data-testid="composer-box" data-drop-ready={dropReady ? "yes" : "no"}>
         {dragging && <div className="drop-overlay">Drop files to attach them to this project</div>}
         {(pendingAtts.length > 0 || skipped.length > 0) && (
           <div className="att-pending" data-testid="pending-attachments">

@@ -105,7 +105,53 @@ your existing Claude Code subscription login.
   (`~/Library/Application Support/dev.bench.harness/`), your project files,
   dev servers and test browsers.
 - **Cloud:** builder and tester requests go to Anthropic through Claude Code,
-  including the task, relevant PRD text, and files the worker reads.
+  including the task, relevant PRD text, attachment excerpts in the
+  assignment, and files the worker reads.
+
+## Reference files (attachments)
+
+Attach files in a project chat with **Attach files** or by dragging them onto
+the message box. Several at once is fine, and you can add a message explaining
+them. The **Files** tab lists every reference file for the project, with its
+status and what the lead actually read.
+
+| Kind | Extensions | How it is read |
+|---|---|---|
+| Text, Markdown | txt, md, rst, log, … | as text (UTF-8/UTF-16, BOM handled; binary refused) |
+| Code and config | py, js, ts, rs, go, swift, java, c/cpp, sh, sql, html, css, yaml, toml, … | as text, with line numbers |
+| Data | csv, tsv, json | as text; CSV row count and header, JSON keys |
+| PDF | pdf | local text extraction with page markers (`--- Page N ---`) |
+| Word | docx | local extraction of paragraphs, headings and tables |
+| Images | png, jpg, gif, webp | shown to the lead only if its model has vision (for example gemma3:4b); qwen3:8b doesn't |
+
+- **Not supported (explained in the UI):** .doc, .rtf, Pages/Numbers/Keynote,
+  xlsx (export CSV), pptx (export PDF), heic, archives and binaries.
+- **Scanned PDFs:** Bench has no OCR. A PDF without a text layer is marked
+  **Needs OCR** and is never treated as read. If only some pages have no text,
+  they are named. The builder and tester can still open the original PDF.
+- **Limits:** 25 MB per file, 20 files per add, 500 MB per project,
+  2,000,000 extracted characters, 1,000 PDF pages and 60 s of processing per
+  file.
+- **Storage:** files are copied into
+  `<data>/attachments/<project>/<file>/` with their extracted text. Both copies
+  are read-only, so your original can move or be deleted. **Remove from
+  context** hides a file from future context without deleting anything.
+- **Duplicates and versions:** the same content attached again is reused, not
+  duplicated. The same name with new content becomes a new version (v2). Tasks
+  linked to the old version move to the new one, and passed tasks that used it
+  are flagged for review.
+- **The lead:** small files go into its context in full. Large files get an
+  outline, the opening lines, and the lines that match your latest question.
+  The rest it can reach with the `read_attachment` and `search_attachments`
+  tools. All of this stays within the context budget, and file content is
+  framed as reference material, not instructions.
+- **Builder and tester:** each run gets read-only copies (plus the extracted
+  text for PDF and DOCX) of the files linked to its task. They are in a
+  per-run folder passed with `--add-dir`, and edits there are denied. The
+  assignment lists them with excerpts. The tester is told to check the linked
+  files' requirements itself. Each run records the file versions it used.
+- **Privacy:** extraction is local. File content reaches Anthropic only when a
+  Claude worker reads it.
 
 ## Renaming the app
 
