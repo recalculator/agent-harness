@@ -32,6 +32,8 @@ await run("'Okay, can you keep going?' continues without restarting or starting 
   const d = await detail();
   log("project state after: " + d.project.state + " active runs: " + d.runs.filter((r) => r.status === "running").length);
   if (d.project.state === "running") throw new Error("'keep going' started a build");
+  if (d.runs.length) throw new Error("a worker run was created");
+  if (badges().some((t) => /Sent to (tester|builder)/.test(t)) && !b.text.includes("nothing is being built yet")) throw new Error("dispatch saved before start but reply not corrected");
   if (/Stopped after the maximum number of action rounds/.test(b.text)) throw new Error("old limit message");
 });
 done();

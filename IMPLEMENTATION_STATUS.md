@@ -9,6 +9,30 @@ real local model and real Claude Code: chat → PRD → tasks → start → test
 (test-first) → builder → tester (validate) → finished. This was driven through the
 real packaged app's UI.
 
+## 2026-12-19: lead file-reading loop (fixed)
+
+- **Root cause.** Traced with a logging proxy on a copy of the affected conversation.
+  - qwen3:8b called `read_attachment(start_line=201, end_line=200)`: the start line advanced but the end line stayed at its first value. Bench clamped that to one line and pointed at the next line, so each of the 6 rounds read one line.
+  - The limit round then saved an empty reply.
+  - "Continue" had no record of the reads, so it replayed them.
+  - Tool calls and results were correctly passed back to the model, and nothing was truncated.
+- **Fixes.**
+  - Backwards ranges read forward.
+  - Per-reply read tracking per file version. Repeat reads and reads of files already in context are refused.
+  - A reserved final answer round with tools off, plus a grounded fallback.
+  - A checkpoint holds the goal, reads, findings and remaining work. "Continue" resumes from it, at most 3 times.
+  - A context-window guard.
+  - Ranges the model asked for stay owed until read, and the model is nudged back to finish them, at most twice per reply.
+  - A lone small file is inlined whole.
+  - `start_building` requires build intent, so "keep going" can't start a build.
+  - Dispatches saved before start get an explicit "nothing is being built yet" note.
+  - Badges show file and range; stop reasons are labeled.
+- **Tests.** 136 Rust tests, including repeated reads, multi-section reads, context retention, limit recovery, continuation and fabricated coverage. 10 vitest tests.
+- **Packaged app** (`src-tauri/target/release/bundle/macos/Bench.app`), on a copy of the user's data with the project pointed at a disposable folder copy:
+  - `native-tests/11-lead-read-loop.js`: the original question got a template-grounded answer; "Okay, can you keep going?" continued with no build (0 runs, project idle).
+  - `native-tests/12-continue-reading.js`: each "continue" resumed exactly at the unread line with no re-reads.
+- **Limitation.** With an 8K context, dense text allows about 150 lines per reply. Long range scans need several "continue" messages and can exceed the 3-continuation cap; Bench then states exactly which lines remain.
+
 ## 2026-12-19: file attachments
 
 Supported formats, limits and behaviour are listed in the README under
