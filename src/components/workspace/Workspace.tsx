@@ -95,7 +95,9 @@ export function Workspace({ projectId, onBack, onError, onToast, subscribe }: {
     }
   };
   const drafts = d.tasks.filter((t) => t.status === "draft").length;
-  const canStart = (p.state === "idle" || p.state === "finished") && drafts > 0;
+  // Drafts to start, or passed tasks whose requirements changed (re-test them).
+  const stale = d.tasks.filter((t) => t.status === "passed" && t.validation_stale).length;
+  const canStart = (p.state === "idle" || p.state === "finished") && (drafts > 0 || stale > 0);
   const mode = (role: Role): AgentMode => {
     if (role === "orchestrator") return d.orchestrator_busy ? "working" : d.orchestrator_pending > 0 ? "queued" : d.questions.length ? "question" : p.state === "blocked" ? "blocked" : p.state === "finished" ? "done" : "idle";
     if (activeRun?.role === role) return "working";

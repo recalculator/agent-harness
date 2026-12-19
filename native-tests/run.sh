@@ -8,7 +8,9 @@ APP="${BENCH_APP:-$here/src-tauri/target/release/bundle/macos/Bench.app}"
 scenario="$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"; data="$2"; timeout="${3:-300}"; keep="${4:-}"
 out="$data/../$(basename "$scenario" .js)-$(date +%H%M%S)"; mkdir -p "$out" "$data"
 before=$(ls ~/Library/Logs/DiagnosticReports | grep -c '^bench' || true)
-open -n "$APP" --env BENCH_DATA_DIR="$data" --env BENCH_UI_SCRIPT="$scenario" --env BENCH_UI_REPORT="$out/report.txt" \
+# EXTRA_ENV="A=1 B=2" adds environment variables to the app launch.
+extra=(); for kv in ${EXTRA_ENV:-}; do extra+=(--env "$kv"); done
+open -n "$APP" ${extra[@]+"${extra[@]}"} --env BENCH_DATA_DIR="$data" --env BENCH_UI_SCRIPT="$scenario" --env BENCH_UI_REPORT="$out/report.txt" \
   --stdout "$out/stdout.txt" --stderr "$out/stderr.txt"
 sleep 2
 pid=$(pgrep -nf "$APP/Contents/MacOS/bench")
@@ -16,7 +18,7 @@ echo "app pid=$pid  (report: $out/report.txt)"
 peak_b=0; peak_o=0; peak_w=0; worst=1; t=0; exited=0
 while [ $t -lt "$timeout" ]; do
   if ! kill -0 "$pid" 2>/dev/null; then exited=1; break; fi
-  grep -q " DONE$" "$out/report.txt" 2>/dev/null && break
+  grep -qE " (DONE|QUIT_NOW)$" "$out/report.txt" 2>/dev/null && break
   b=$(ps -o rss= -p "$pid" 2>/dev/null | tr -d ' '); b=${b:-0}
   o=$(ps -Ao rss=,comm= | awk '/ollama|llama-server/ {s+=$1} END {print s+0}')
   w=$(ps -Ao rss=,comm= | awk '/WebKit.WebContent|WebKit.Networking|WebKit.GPU/ {s+=$1} END {print s+0}')

@@ -656,3 +656,90 @@ async fn reply_cut_off_midway_is_a_failed_reply_and_can_be_retried() {
     wait_turns(&fx, &p.id).await;
     assert_eq!(last_msg(&fx, &p.id).content, "Complete answer.");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn changed_requirement_on_finished_project_can_be_restarted_for_retest() {
+    let fx = fixture(vec![]);
+    let p = project(&fx, 0, "Changed");
+    plan(&fx, &p.id, json!([{"key":"T1","title":"x","acceptance_criteria":["a"]}]));
+    script(&fx, "builder", 1, &builder_ok("built"), None);
+    script(&fx, "tester", 1, &tester("pass", true), None);
+    fx.engine.start_building(&p.id).unwrap();
+    for _ in 0..4 { fx.engine.tick().unwrap(); wait_idle(&fx).await; }
+    assert_eq!(proj(&fx, &p.id).state, ProjectState::Finished);
+    // The user adds an acceptance criterion in the Tasks panel.
+    let t = task(&fx, &p.id, "T1");
+    fx.engine.save_task(&p.id, actions::TaskSpec { key: Some("T1".into()), title: t.title.clone(), description: String::new(), acceptance_criteria: vec!["a".into(), "b".into()], depends_on: vec![], priority: None, test_first: None }).unwrap();
+    assert!(task(&fx, &p.id, "T1").validation_stale);
+    fx.engine.start_building(&p.id).unwrap();
+    let t = task(&fx, &p.id, "T1");
+    assert_eq!(t.status, TaskStatus::AwaitingTesting);
+    assert_eq!(proj(&fx, &p.id).state, ProjectState::Running);
+    // The tester re-validates against the new criteria (and here finds it unmet).
+    script(&fx, "tester", 2, &tester("fail", false), None);
+    fx.engine.tick().unwrap();
+    wait_idle(&fx).await;
+    assert_eq!(task(&fx, &p.id, "T1").status, TaskStatus::NeedsFixes);
+}
+
+// Live finding: a builder stopped before Claude saved its conversation left a
+// session id that `--resume` could not find. Claude reports this only in
+// `errors`/`startup_failure_reason` (empty `result`), so Bench retried the same
+// dead session three times, counted each as a fix attempt, and blocked the task.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn missing_resume_session_starts_fresh_without_counting_an_attempt() {
+    let fx = fixture(vec![]);
+    let p = project(&fx, 0, "Resume");
+    plan(&fx, &p.id, json!([{"key":"T1","title":"x","acceptance_criteria":["y"]}]));
+    fx.engine.with_db(|c| { let mut pr = db::get_project(c, &p.id).map_err(dbe)?.unwrap(); pr.builder_session_id = Some("dead-session".into()); db::update_project(c, &pr).map_err(dbe) }).unwrap();
+    script(&fx, "builder", 1, &[json!({"type":"result","subtype":"error_during_execution","duration_ms":0,"is_error":true,"num_turns":0,"session_id":"dead-session","permission_denials":[],"errors":["No conversation found with session ID: dead-session"],"startup_failure_reason":"resume_target_not_found"})], None);
+    script(&fx, "builder", 2, &builder_ok("built"), None);
+    fx.engine.start_building(&p.id).unwrap();
+    fx.engine.tick().unwrap();
+    wait_idle(&fx).await;
+    assert!(read(&fx, "builder.1.args").contains("--resume\ndead-session"));
+    let t = task(&fx, &p.id, "T1");
+    assert_eq!(t.attempts, 0, "a missing session is not a fix attempt");
+    assert_eq!(t.status, TaskStatus::Queued);
+    assert!(proj(&fx, &p.id).builder_session_id.is_none());
+    fx.engine.tick().unwrap();
+    wait_idle(&fx).await;
+    let args2 = read(&fx, "builder.2.args");
+    assert!(args2.contains("--session-id") && !args2.contains("--resume"), "second run starts a fresh session");
+    assert_eq!(task(&fx, &p.id, "T1").status, TaskStatus::AwaitingTesting);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn other_startup_failure_blocks_with_reason_and_no_attempt() {
+    let fx = fixture(vec![]);
+    let p = project(&fx, 0, "Startup");
+    plan(&fx, &p.id, json!([{"key":"T1","title":"x","acceptance_criteria":["y"]}]));
+    script(&fx, "builder", 1, &[json!({"type":"result","subtype":"error_during_execution","is_error":true,"num_turns":0,"result":"","errors":["Invalid model name: haikuu"],"startup_failure_reason":"invalid_model"})], None);
+    fx.engine.start_building(&p.id).unwrap();
+    fx.engine.tick().unwrap();
+    wait_idle(&fx).await;
+    let t = task(&fx, &p.id, "T1");
+    assert_eq!(t.status, TaskStatus::Blocked);
+    assert_eq!(t.attempts, 0);
+    assert!(t.blocked_reason.unwrap().contains("Invalid model name"));
+    assert!(fx.engine.tick().unwrap().is_empty(), "no tight retry loop");
+    // Every open task is blocked, so the project shows it is waiting for the user.
+    let pr = proj(&fx, &p.id);
+    assert_eq!(pr.state, ProjectState::Blocked);
+    assert!(pr.blocked_reason.unwrap().contains("Invalid model name"));
+    // Retry on the task puts the project back to work.
+    script(&fx, "builder", 2, &builder_ok("built"), None);
+    fx.engine.retry_task(&p.id, &t.id).unwrap();
+    assert_eq!(proj(&fx, &p.id).state, ProjectState::Running);
+    assert_eq!(fx.engine.tick().unwrap().len(), 1);
+    wait_idle(&fx).await;
+    assert_eq!(task(&fx, &p.id, "T1").status, TaskStatus::AwaitingTesting);
+}
+
+#[test]
+fn worker_prompts_explain_unattended_command_rules() {
+    // Live finding: testers appended `echo "EXIT=$?"` or redirected to /tmp, which
+    // Claude Code denies without an approval surface, so Playwright never ran.
+    assert!(crate::worker::COMMAND_RULES.contains("$?"));
+    assert!(crate::worker::COMMAND_RULES.contains("outside the project"));
+}

@@ -655,7 +655,10 @@ pub fn start_project(c: &Connection, project_id: &str) -> Result<usize, String> 
         return Err("there is no PRD yet; describe the product to the orchestrator first".into());
     }
     let tasks = db::list_tasks(c, project_id).map_err(dbe)?;
-    let workable = tasks.iter().filter(|t| !task_state::is_terminal(t.status)).count();
+    // A passed task whose requirements changed (validation stale) is work too:
+    // it goes back to the tester for re-validation.
+    let restale = |t: &Task| t.status == TaskStatus::Passed && t.validation_stale;
+    let workable = tasks.iter().filter(|t| !task_state::is_terminal(t.status) || restale(t)).count();
     if workable == 0 {
         return Err("there are no open tasks to work on".into());
     }
@@ -663,6 +666,10 @@ pub fn start_project(c: &Connection, project_id: &str) -> Result<usize, String> 
     for mut t in tasks {
         let target = match t.status {
             TaskStatus::Draft => Some(task_state::initial_work_status(&t)),
+            TaskStatus::Passed if t.validation_stale => {
+                t.test_phase = TestPhase::Validate;
+                Some(TaskStatus::AwaitingTesting)
+            }
             TaskStatus::Paused => { task_state::unpause(&mut t); None }
             _ => None,
         };

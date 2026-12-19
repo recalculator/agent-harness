@@ -17,6 +17,32 @@ pub struct ResultInfo {
     pub num_turns: Option<i64>,
     pub duration_ms: Option<i64>,
     pub terminal_reason: Option<String>,
+    /// Error strings Claude Code reports with a result (e.g. a missing session).
+    pub errors: Vec<String>,
+    /// Why the session could not start, e.g. "resume_target_not_found".
+    pub startup_failure: Option<String>,
+}
+
+impl ResultInfo {
+    /// `--resume` named a session Claude Code no longer has (for example the
+    /// run was stopped before the conversation was first saved).
+    pub fn resume_target_missing(&self) -> bool {
+        self.startup_failure.as_deref() == Some("resume_target_not_found")
+            || self.errors.iter().chain(std::iter::once(&self.result_text)).any(|e| e.contains("No conversation found"))
+    }
+    /// The session never started working (no turns) and Claude reported why.
+    pub fn startup_error(&self) -> Option<String> {
+        if !self.is_error || self.num_turns.unwrap_or(0) > 0 {
+            return None;
+        }
+        let msg = self.errors.join("; ");
+        match (&self.startup_failure, msg.is_empty()) {
+            (Some(r), true) => Some(r.clone()),
+            (Some(r), false) => Some(format!("{msg} ({r})")),
+            (None, false) => Some(msg),
+            (None, true) => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -178,6 +204,8 @@ pub fn parse_line(line: &str) -> Vec<StreamItem> {
             num_turns: v.get("num_turns").and_then(|n| n.as_i64()),
             duration_ms: v.get("duration_ms").and_then(|n| n.as_i64()),
             terminal_reason: s(&v, "terminal_reason"),
+            errors: v.get("errors").and_then(|e| e.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default(),
+            startup_failure: s(&v, "startup_failure_reason"),
         })],
         other => vec![StreamItem::Other(if other.is_empty() { "unknown".into() } else { other.to_string() })],
     }
@@ -349,5 +377,33 @@ mod tests {
         assert!(usage_limit_signal(&parse_line(res)[0]).is_some());
         let other_err = r#"{"type":"result","subtype":"error_during_execution","is_error":true,"result":"TypeError: boom"}"#;
         assert!(usage_limit_signal(&parse_line(other_err)[0]).is_none());
+    }
+}
+
+#[cfg(test)]
+mod startup_tests {
+    use super::*;
+
+    fn result(line: &str) -> ResultInfo {
+        match parse_line(line).into_iter().next() {
+            Some(StreamItem::Result(r)) => r,
+            other => panic!("not a result: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn missing_resume_session_is_recognized_from_errors_field() {
+        // Verbatim shape observed from Claude Code 2.1.353 after a stopped run.
+        let r = result(r#"{"type":"result","subtype":"error_during_execution","duration_ms":0,"is_error":true,"num_turns":0,"session_id":"a8cfce4a","permission_denials":[],"errors":["No conversation found with session ID: a8cfce4a"],"startup_failure_reason":"resume_target_not_found"}"#);
+        assert!(r.result_text.is_empty());
+        assert!(r.resume_target_missing());
+        assert!(r.startup_error().unwrap().contains("No conversation found"));
+    }
+
+    #[test]
+    fn ordinary_error_after_work_is_not_a_startup_failure() {
+        let r = result(r#"{"type":"result","subtype":"error_max_turns","is_error":true,"num_turns":12,"result":"","errors":[]}"#);
+        assert!(!r.resume_target_missing());
+        assert!(r.startup_error().is_none());
     }
 }

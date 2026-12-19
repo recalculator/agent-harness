@@ -62,3 +62,14 @@ test("settings show model choice and what runs locally vs in the cloud", async (
   await expect(page.getByText("What runs where")).toBeVisible();
   await expect(page.getByText(/builder and tester requests go to Claude/)).toBeVisible();
 });
+
+test("a failed reply offers Retry and keeps the user's message (preview UI logic only)", async ({ page }) => {
+  await page.getByTestId("room-1").click();
+  await page.getByTestId("composer").fill("Hello there");
+  await page.getByTestId("send").click();
+  await expect(page.getByText("Hello there")).toBeVisible();
+  await expect(page.getByTestId("retry-reply")).toBeVisible();
+  await page.getByTestId("retry-reply").click();
+  await expect(page.getByText(/no local model is connected/).first()).toBeVisible();
+  await expect(page.locator(".msg-user")).toHaveCount(1);
+});

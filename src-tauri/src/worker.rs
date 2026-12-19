@@ -91,6 +91,11 @@ fn common_header(a: &Assignment, role: &str) -> String {
     )
 }
 
+/// Verified against Claude Code headless permissions: shell variable expansion
+/// (such as `$?`) and writing outside the project need approval, which an
+/// unattended worker cannot get, so such commands are denied.
+pub const COMMAND_RULES: &str = "\n\nRunning commands (this session is unattended; nobody can approve a permission prompt):\n- Run each command directly from the project folder, e.g. `npm test` or `npx playwright test --workers=1`. The tool already reports the exit code and output.\n- Do not use shell variable expansion (no `$?`, `$VAR`, `$(...)`), do not redirect output to files outside the project, and do not `cd` to other directories. Commands like that are denied automatically.\n- If a command you need is denied, report it (blocker for builders, setup_issue for testers) instead of working around it.";
+
 pub fn builder_prompt(a: &Assignment) -> String {
     let t = a.task;
     let mut s = common_header(a, "builder");
@@ -104,6 +109,7 @@ pub fn builder_prompt(a: &Assignment) -> String {
         s.push_str("\n\nNOTE: your previous run on this task was interrupted. Inspect the current state of the files first; do not blindly redo work that is already present.");
     }
     s.push_str("\n\nRules:\n- Implement only this task. Make focused changes; keep existing style.\n- Preserve uncommitted user changes. Never run git push, reset, checkout, clean, rebase, or delete unrelated files.\n- You may run quick checks (build, typecheck, existing unit tests). Formal acceptance testing belongs to the tester.\n- Do not leave servers running. If you start one for a check, stop it before finishing.\n- If something blocks you (missing credentials, unclear requirement), stop and report it as a blocker instead of guessing.\n\nWhen done, return the structured handoff: status, summary, files_changed, assumptions, blockers, suggested_validation, and checks_run (only commands you actually ran, with real exit codes).");
+    s.push_str(COMMAND_RULES);
     s
 }
 
@@ -124,9 +130,10 @@ pub fn tester_prompt(a: &Assignment, phase: TestPhase) -> String {
         TestPhase::Validate => s.push_str("\n\n=== MODE: VALIDATE ===\nVerify the implementation against every acceptance criterion. Inspect the code, write or extend meaningful unit/integration tests, and run the relevant existing tests."),
     }
     s.push_str(&format!(
-        "\n\nRules:\n- Do NOT edit product/application code. Only create or maintain test files and test configuration. If product code must change, describe it in product_issues_for_builder and return verdict fail.\n- Never weaken, skip, or delete tests, and never reinterpret requirements to get a pass.\n- Use the project's existing test framework. Use the appropriate framework for native or backend-only projects; do not force Playwright where it does not apply.\n- For web/browser workflows use Playwright: prefer the project's installed setup, start the app with a controlled local server (Playwright webServer config preferred so it is cleaned up), run with --workers={} , and capture traces/screenshots on failure (e.g. --trace retain-on-failure). Stop any server you start.\n- Missing browsers, missing dependencies, or a failing environment are setup issues: return verdict setup_issue, not pass. If only external-service credentials are missing, list them in credentials_missing and do not count that as an implementation failure.\n- Report EVERY check you actually ran in `checks` with the exact command, cwd, real exit code, kind, and an output excerpt. A pass requires at least one real passing test run. List requirements you could not verify in `unverified`.\n- Report failures with evidence and reproduction steps.",
+        "\n\nRules:\n- Do NOT edit product/application code. Only create or maintain test files and test configuration. If product code must change, describe it in product_issues_for_builder and return verdict fail.\n- Never weaken, skip, or delete tests, and never reinterpret requirements to get a pass.\n- Use the project's existing test framework. Use the appropriate framework for native or backend-only projects; do not force Playwright where it does not apply.\n- For web/browser workflows use Playwright: prefer the project's installed setup, start the app with a controlled local server (Playwright webServer config preferred so it is cleaned up), run with --workers={} , and capture traces/screenshots on failure (e.g. --trace retain-on-failure). Stop any server you start.\n- Missing browsers, missing dependencies, or a failing environment are setup issues: return verdict setup_issue, not pass. If only external-service credentials are missing, list them in credentials_missing and do not count that as an implementation failure.\n- Report EVERY check you actually ran in `checks` with the exact command, cwd, real exit code, kind, and an output excerpt. A pass requires at least one real passing test run. List requirements you could not verify in `unverified`.\n- Report failures with evidence and reproduction steps.\n- Every test command you run must be a real check of this project, run in its folder. Do not run deliberately failing experiments (mutation tests, negative controls, or tests against copies of the project): Bench verifies the commands it observes, and in VALIDATE mode any failing test command counts as a failed check (in TEST-FIRST mode your new tests are expected to fail).",
         a.playwright_workers.max(1)
     ));
+    s.push_str(COMMAND_RULES);
     s
 }
 
@@ -407,7 +414,7 @@ mod tests {
     use crate::claude::stream::ResultInfo;
 
     fn res(structured: Value) -> ResultInfo {
-        ResultInfo { subtype: "success".into(), is_error: false, result_text: "ok".into(), structured: Some(structured), session_id: None, permission_denials: vec![], api_error_status: None, num_turns: None, duration_ms: None, terminal_reason: None }
+        ResultInfo { subtype: "success".into(), is_error: false, result_text: "ok".into(), structured: Some(structured), session_id: None, permission_denials: vec![], api_error_status: None, num_turns: None, duration_ms: None, terminal_reason: None, errors: vec![], startup_failure: None }
     }
 
     fn bash(cmd: &str, err: bool, out: &str) -> ObservedTool {

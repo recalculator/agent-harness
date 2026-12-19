@@ -999,9 +999,21 @@ impl Engine {
     }
 
     fn check_completion(self: &Arc<Self>, project_id: &str) -> Result<(), String> {
+        let lead_busy = self.turns_pending.lk().get(project_id).copied().unwrap_or(0) > 0;
         let outcome = self.with_db(|c| {
             let tasks = db::list_tasks(c, project_id).map_err(dbe)?;
             let live: Vec<&Task> = tasks.iter().filter(|t| t.status != TaskStatus::Cancelled).collect();
+            // Nothing can move without the user: every open task is blocked.
+            let open: Vec<&Task> = live.iter().copied().filter(|t| t.status != TaskStatus::Passed).collect();
+            if !lead_busy && !open.is_empty() && open.iter().all(|t| t.status == TaskStatus::Blocked) {
+                let mut p = db::get_project(c, project_id).map_err(dbe)?.ok_or("project gone")?;
+                let reasons: Vec<String> = open.iter().map(|t| format!("{}: {}", t.key, truncate(t.blocked_reason.as_deref().unwrap_or("needs your input"), 160))).collect();
+                p.state = ProjectState::Blocked;
+                p.blocked_reason = Some(format!("Waiting for you. {}", reasons.join(" · ")));
+                p.current_activity = None;
+                db::update_project(c, &p).map_err(dbe)?;
+                return Ok(Some(format!("blocked:{}", reasons.join(" · "))));
+            }
             if live.is_empty() || live.iter().any(|t| t.status != TaskStatus::Passed) {
                 return Ok(None);
             }
@@ -1024,6 +1036,10 @@ impl Engine {
             Ok(Some(format!("finished:{}", live.len())))
         })?;
         match outcome.as_deref() {
+            Some(s) if s.starts_with("blocked:") => {
+                self.activity(Some(project_id), "warn", &format!("Waiting for you: every open task is blocked ({})", &s[8..]));
+                self.changed(project_id);
+            }
             Some(s) if s.starts_with("revalidate:") => {
                 self.activity(Some(project_id), "info", &format!("Code changed after validation; re-testing {}", &s[11..]));
                 self.wake.notify_one();
@@ -1256,16 +1272,27 @@ impl Engine {
                     let when = ul.resets_at.and_then(|t| chrono::DateTime::from_timestamp(t, 0)).map(|d| format!(" It resets around {} UTC.", d.format("%H:%M"))).unwrap_or_default();
                     self.set_claude_hold(&format!("{}.{when} Progress is saved; click Resume Claude when it has reset.", ul.message.trim_end_matches('.')), ul.resets_at);
                     event_text = Some(format!("Waiting for Claude usage to reset. {role_label} work on {} is saved and will continue after you resume.", task.key));
-                } else if out.result.as_ref().map(|r| r.is_error && (r.result_text.contains("No conversation found") || r.result_text.contains("session"))).unwrap_or(false) && matches!(session, SessionMode::Resume(_)) && out.result.as_ref().map(|r| r.num_turns.unwrap_or(0) == 0).unwrap_or(false) {
-                    // Saved session no longer exists: start a fresh one next time, without counting an attempt.
+                } else if matches!(session, SessionMode::Resume(_)) && out.result.as_ref().map(|r| r.resume_target_missing() && r.num_turns.unwrap_or(0) == 0).unwrap_or(false) {
+                    // The saved session does not exist (e.g. the run was stopped before
+                    // Claude saved it): start a fresh session next time. Not a fix attempt.
                     run.status = RunStatus::Failed;
                     run.error = Some("Saved Claude session was not found; a new session will be started".into());
                     task_state::return_to_queue(&mut task_now, false);
                     self.with_db(|c| {
-                        let mut p = db::get_project(c, &pid).map_err(dbe)?.unwrap();
+                        let mut p = db::get_project(c, &pid).map_err(dbe)?.ok_or("project gone")?;
                         if role == Role::Builder { p.builder_session_id = None; } else { p.tester_session_id = None; }
                         db::update_project(c, &p).map_err(dbe)
                     })?;
+                    event_text = Some(format!("{role_label} session for {} could not be resumed (it was never saved); starting a fresh session.", task.key));
+                } else if let Some(err) = out.result.as_ref().and_then(|r| r.startup_error()) {
+                    // Claude Code could not start this session at all. That is not the
+                    // task's fault, so it is not counted as a fix attempt; block with
+                    // the real reason instead of retrying in a tight loop.
+                    run.status = RunStatus::Failed;
+                    run.error = Some(format!("Claude Code could not start: {err}"));
+                    task_state::set_status(&mut task_now, TaskStatus::Blocked)?;
+                    task_now.blocked_reason = Some(format!("Claude Code could not start the {role_label} session: {err}. Fix the cause, then press Retry on the task."));
+                    event_text = Some(format!("{role_label} could not start on {}: {err}", task.key));
                 } else if role == Role::Builder {
                     let (outcome, handoff, summary) = worker::interpret_builder(out.result.as_ref(), out.exit_code, &out.stderr_tail);
                     run.handoff = handoff;
